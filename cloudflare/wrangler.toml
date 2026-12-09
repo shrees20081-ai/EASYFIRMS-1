@@ -1,0 +1,42 @@
+name = "easyfirms-pms"
+main = "worker.ts"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "../dist"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "easyfirms_db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "VAULT_R2"
+bucket_name = "easyfirms-vault"
+
+[[kv_namespaces]]
+binding = "SESSION_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+[[queues.producers]]
+binding = "COMPLIANCE_QUEUE"
+queue = "easyfirms-compliance-jobs"
+
+[[queues.consumers]]
+queue = "easyfirms-compliance-jobs"
+max_batch_size = 10
+
+[durable_objects]
+bindings = [
+  { name = "CHAT_ROOM", class_name = "FirmChatRoom" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["FirmChatRoom"]
+
+[triggers]
+crons = ["0 4 * * *"]

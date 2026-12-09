@@ -1,0 +1,8 @@
+{
+  "name": "EASYFIRMS",
+  "description": "Practice Management SaaS Platform for Indian CA, CS \u0026 Tax Firms — automate GST, Income Tax, MCA compliance, client portals, time tracking, and firm billing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,63 @@
+services:
+  - type: web
+    name: easyfirms-api
+    runtime: node
+    plan: free
+    buildCommand: npm install --legacy-peer-deps
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: API_ONLY
+        value: "true"
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: PUBLIC_FRONTEND_URL
+        sync: false
+      - key: STRICT_CLOUD_PERSISTENCE
+        value: "false"
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: CREDENTIAL_ENCRYPTION_KEY
+        generateValue: true
+      - key: SUPERADMIN_PASSWORD
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: TRIGIS_ENDPOINT
+        value: https://t3.storage.dev
+      - key: TRIGIS_ACCESS_KEY_ID
+        sync: false
+      - key: TRIGIS_SECRET_ACCESS_KEY
+        sync: false
+      - key: TRIGIS_BUCKET
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET_NAME
+        sync: false
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_D1_DATABASE_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      - key: WHATSAPP_API_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: FAMGATEWAY_API_KEY
+        sync: false
+      - key: FAMGATEWAY_FAM_ID
+        sync: false
+      - key: FAMGATEWAY_WEBHOOK_SECRET
+        sync: false
+      - key: RENDER_API_KEY
+        sync: false
+      - key: RENDER_SERVICE_ID
+        sync: false

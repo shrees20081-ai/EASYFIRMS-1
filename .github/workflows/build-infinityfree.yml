@@ -1,0 +1,74 @@
+name: Build InfinityFree Frontend (dist)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: "Backend API Origin URL (Railway)"
+        required: false
+        default: "https://easyfirms-production.up.railway.app"
+
+permissions:
+  contents: read
+
+jobs:
+  build-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies (Bun with npm fallback)
+        run: |
+          bun install || npm install --legacy-peer-deps
+
+      - name: Build static frontend for InfinityFree (.rf.gd)
+        env:
+          VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.VITE_API_BASE_URL || 'https://easyfirms-production.up.railway.app' }}
+          VITE_PUBLIC_SITE_URL: ${{ vars.VITE_PUBLIC_SITE_URL || 'https://easyfirm.rf.gd' }}
+        run: |
+          bun run build || npm run build
+
+      - name: Verify dist output, .htaccess, SEO artifacts, and InfinityFree ZIP
+        run: |
+          test -f dist/index.html
+          test -f dist/.htaccess
+          test -f dist/robots.txt
+          test -f dist/sitemap.xml
+          test -f dist/seo-pages/gst-compliance-software.html
+          test -f dist/seo-pages/tools__gst-due-date-calendar.html
+          test -f dist/seo-pages/compare__easyfirms-vs-excel.html
+          test -f dist/seo-pages/ca-software-mumbai.html
+          test -f build/easyfirms-infinityfree-dist.zip
+          ls -la dist/
+          ls -la dist/seo-pages/
+
+      - name: Upload InfinityFree dist package (flat htdocs root including hidden .htaccess)
+        uses: actions/upload-artifact@v4
+        with:
+          name: infinityfree-dist
+          path: dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload single ready-to-extract InfinityFree ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: easyfirms-infinityfree-zip
+          path: build/easyfirms-infinityfree-dist.zip
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,75 @@
+DirectoryIndex index.html index.htm
+AddType application/xml .xml
+AddType text/plain .txt
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /
+
+  # Canonical host: redirect www.easyfirm.rf.gd to apex easyfirm.rf.gd
+  RewriteCond %{HTTP_HOST} ^www\.easyfirm\.rf\.gd$ [NC]
+  RewriteRule ^(.*)$ https://easyfirm.rf.gd/$1 [R=301,L]
+
+  # Strip duplicate /index.html requests to /
+  RewriteCond %{THE_REQUEST} \s/+index\.html[\s?] [NC]
+  RewriteRule ^index\.html$ / [R=301,L]
+
+  # Serve root / directly via index.html (avoids directory-index 403 on strict Apache/InfinityFree hosts)
+  RewriteRule ^$ index.html [L]
+
+  # Serve pre-rendered SEO HTML with route-specific meta, canonical & JSON-LD (no directory 301 slash redirect)
+  RewriteRule ^ca-practice-management-software/?$ seo-pages/ca-practice-management-software.html [L]
+  RewriteRule ^gst-compliance-software/?$ seo-pages/gst-compliance-software.html [L]
+  RewriteRule ^tax-audit-task-management/?$ seo-pages/tax-audit-task-management.html [L]
+  RewriteRule ^ca-firm-billing-software/?$ seo-pages/ca-firm-billing-software.html [L]
+  RewriteRule ^tds-return-filing-software/?$ seo-pages/tds-return-filing-software.html [L]
+  RewriteRule ^mca-roc-compliance-software/?$ seo-pages/mca-roc-compliance-software.html [L]
+  RewriteRule ^dsc-client-vault-software/?$ seo-pages/dsc-client-vault-software.html [L]
+  RewriteRule ^cloud-accounting-for-ca-firms/?$ seo-pages/cloud-accounting-for-ca-firms.html [L]
+  RewriteRule ^pms/?$ seo-pages/pms.html [L]
+  RewriteRule ^pricing/?$ seo-pages/pricing.html [L]
+  RewriteRule ^tools/gst-calculators/?$ seo-pages/tools__gst-calculators.html [L]
+  RewriteRule ^tools/gst-due-date-calendar/?$ seo-pages/tools__gst-due-date-calendar.html [L]
+  RewriteRule ^tools/income-tax-due-date-calendar/?$ seo-pages/tools__income-tax-due-date-calendar.html [L]
+  RewriteRule ^tools/tds-due-date-calendar/?$ seo-pages/tools__tds-due-date-calendar.html [L]
+  RewriteRule ^compare/easyfirms-vs-excel/?$ seo-pages/compare__easyfirms-vs-excel.html [L]
+  RewriteRule ^compare/flat-pricing-vs-per-user-ca-software/?$ seo-pages/compare__flat-pricing-vs-per-user-ca-software.html [L]
+  RewriteRule ^ca-software-mumbai/?$ seo-pages/ca-software-mumbai.html [L]
+  RewriteRule ^ca-software-delhi/?$ seo-pages/ca-software-delhi.html [L]
+  RewriteRule ^ca-software-bengaluru/?$ seo-pages/ca-software-bengaluru.html [L]
+  RewriteRule ^ca-software-ahmedabad/?$ seo-pages/ca-software-ahmedabad.html [L]
+  RewriteRule ^tools/?$ seo-pages/tools.html [L]
+  RewriteRule ^books/?$ seo-pages/books.html [L]
+  RewriteRule ^websites/?$ seo-pages/websites.html [L]
+  RewriteRule ^about/?$ seo-pages/about.html [L]
+  RewriteRule ^faq/?$ seo-pages/faq.html [L]
+  RewriteRule ^support/?$ seo-pages/support.html [L]
+  RewriteRule ^contact/?$ seo-pages/contact.html [L]
+  RewriteRule ^privacy/?$ seo-pages/privacy.html [L]
+  RewriteRule ^terms/?$ seo-pages/terms.html [L]
+  RewriteRule ^refund[-_]policy/?$ seo-pages/refund-policy.html [L]
+
+  # Do not rewrite existing files (robots.txt, sitemap.xml, assets) or directories
+  RewriteCond %{REQUEST_FILENAME} -f [OR]
+  RewriteCond %{REQUEST_FILENAME} -d
+  RewriteRule ^ - [L]
+
+  # Route all other SPA client paths (e.g. /pms/*, /account/*, /login) to index.html, never .xml/.txt
+  RewriteCond %{REQUEST_URI} !\.(?:xml|txt)$ [NC]
+  RewriteRule ^ index.html [L]
+</IfModule>
+
+<IfModule mod_headers.c>
+  Header set X-Content-Type-Options "nosniff"
+  Header set Referrer-Policy "strict-origin-when-cross-origin"
+
+  <FilesMatch "\.(js|css|png|jpg|jpeg|webp|svg|ico|woff2)$">
+    Header set Cache-Control "public, max-age=604800"
+  </FilesMatch>
+  <FilesMatch "^(robots\.txt|sitemap\.xml)$">
+    Header set Cache-Control "public, max-age=3600"
+  </FilesMatch>
+  <FilesMatch "\.html$">
+    Header set Cache-Control "no-cache, no-store, must-revalidate"
+  </FilesMatch>
+</IfModule>
