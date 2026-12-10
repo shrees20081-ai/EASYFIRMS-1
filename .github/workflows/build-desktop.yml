@@ -2,21 +2,28 @@ name: Build EASYFIRMS Desktop Apps (Windows & macOS)
 
 on:
   push:
+    branches:
+      - "main"
+    paths:
+      - "desktop/**"
+      - ".github/workflows/build-desktop.yml"
+      - "package.json"
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish installers to GitHub Releases (requires tag or creates v1.0.0-desktop)"
+        description: "Publish installers to GitHub Releases & Tigris"
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
 
 jobs:
   build-desktop:
+    environment: EASYFIRMS
     strategy:
       fail-fast: false
       matrix:
@@ -73,8 +80,9 @@ jobs:
 
   publish-release:
     needs: build-desktop
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release != 'false')
     runs-on: ubuntu-latest
+    environment: EASYFIRMS
     steps:
       - name: Download Windows & macOS artifacts
         uses: actions/download-artifact@v4

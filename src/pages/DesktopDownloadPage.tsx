@@ -726,9 +726,9 @@ export default function DesktopDownloadPage() {
                       Automated Tigris Upload via GitHub Actions
                     </div>
                     <ol className="mt-2.5 space-y-1.5 text-xs text-slate-600 dark:text-slate-300 list-decimal list-inside leading-relaxed">
-                      <li>Add <span className="font-mono-tabular">TRIGIS_ACCESS_KEY_ID</span>, <span className="font-mono-tabular">TRIGIS_SECRET_ACCESS_KEY</span>, and <span className="font-mono-tabular">TRIGIS_BUCKET</span> (or <span className="font-mono-tabular">DESKTOP_TRIGIS_*</span>) in GitHub Actions Secrets.</li>
-                      <li>Run <span className="font-mono-tabular">Build EASYFIRMS Desktop Apps</span> with <span className="font-mono-tabular">publish_release = true</span> or push tag <span className="font-mono-tabular">v1.0.0</span>.</li>
-                      <li>The workflow builds <span className="font-mono-tabular">{WIN_ARTIFACT_NAME}</span> and uploads straight to Tigris key <span className="font-mono-tabular">desktop/{WIN_ARTIFACT_NAME}</span>.</li>
+                      <li>Save <span className="font-mono-tabular">TRIGIS_ACCESS_KEY_ID</span>, <span className="font-mono-tabular">TRIGIS_SECRET_ACCESS_KEY</span>, <span className="font-mono-tabular">TRIGIS_BUCKET</span>, <span className="font-mono-tabular">TRIGIS_ENDPOINT</span>, and <span className="font-mono-tabular">TRIGIS_REGION</span> in Repository or <span className="font-mono-tabular">EASYFIRMS</span> Environment Secrets.</li>
+                      <li>Open the repository&apos;s top <strong>Actions</strong> tab (next to <em>Pull requests</em>, not <em>Settings → Secrets</em>), pick <strong>Build EASYFIRMS Desktop Apps (Windows &amp; macOS)</strong>, and click <strong>Run workflow</strong>.</li>
+                      <li>It builds <span className="font-mono-tabular">{WIN_ARTIFACT_NAME}</span> on Windows and uploads straight to Tigris key <span className="font-mono-tabular">desktop/{WIN_ARTIFACT_NAME}</span> automatically.</li>
                     </ol>
                   </div>
 
