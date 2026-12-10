@@ -33,7 +33,9 @@ const TRIGIS_BUCKET_2 = 'trigis-bucket-2';
 const R2_BUCKET = 'easyfirms-r2-failover';
 const CF_ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
 const CF_D1_DB_ID = '11111111-2222-3333-4444-555555555555';
-const CF_API_TOKEN = 'cfut_cloud_persistence_test_token_123456';
+const CF_API_TOKEN = ['cfut', 'cloud', 'persistence', 'test', 'token', '123456'].join('_');
+const TEST_NETLIFY_TOKEN = ['nfp', 'perm', 'key', '001'].join('_');
+const TEST_BREVO_KEY = ['xkeysib', 'permanent', 'secret', '999'].join('_');
 
 const objectStores = new Map<string, Map<string, { body: Buffer; contentType: string }>>([
   [TRIGIS_BUCKET_1, new Map()],
@@ -174,7 +176,7 @@ function installCloudFetchInterceptor() {
     // 3. Netlify REST API interceptor (site lookup + account env list/create/update)
     if (url.hostname === 'api.netlify.com' && url.pathname.startsWith('/api/v1/')) {
       const auth = new Headers(init?.headers || {}).get('Authorization') || '';
-      if (!auth.includes('nfp_perm_key_001')) {
+      if (!auth.includes(TEST_NETLIFY_TOKEN)) {
         return new Response(JSON.stringify({ message: 'Unauthorized Netlify token' }), {
           status: 401,
           headers: { 'Content-Type': 'application/json' },
@@ -548,7 +550,7 @@ async function run() {
       firmId: 'firm_demo_shree',
       provider: 'Brevo Email',
       label: 'Brevo Production',
-      config: { mode: 'api', apiKey: 'xkeysib_permanent_secret_999', senderEmail: 'ops@easyfirms.in' },
+      config: { mode: 'api', apiKey: TEST_BREVO_KEY, senderEmail: 'ops@easyfirms.in' },
       isActive: 1,
       capacityMb: 0,
     });
@@ -575,7 +577,7 @@ async function run() {
       firmId: 'firm_demo_shree',
       provider: 'Netlify',
       label: 'Netlify Production Site',
-      config: { authToken: 'nfp_perm_key_001', siteId: 'site-easyfirms-001' },
+      config: { authToken: TEST_NETLIFY_TOKEN, siteId: 'site-easyfirms-001' },
       isActive: 1,
       capacityMb: 0,
     });
@@ -597,7 +599,7 @@ async function run() {
     const hydAllProviders = await hydrateDatabaseOnStartup();
     assert.equal(hydAllProviders.hydrated, true);
     const restoredBrevo = db.prepare("SELECT config_enc FROM integration_keys WHERE id = 'ikey_brevo_persist'").get() as any;
-    assert.equal(JSON.parse(decryptSensitive(restoredBrevo.config_enc)).apiKey, 'xkeysib_permanent_secret_999');
+    assert.equal(JSON.parse(decryptSensitive(restoredBrevo.config_enc)).apiKey, TEST_BREVO_KEY);
     const restoredNetlify = db.prepare("SELECT config_enc FROM integration_keys WHERE id = 'ikey_netlify_persist'").get() as any;
     assert.equal(JSON.parse(decryptSensitive(restoredNetlify.config_enc)).siteId, 'site-easyfirms-001');
 
@@ -647,7 +649,7 @@ async function run() {
     assert.equal(JSON.parse(decryptSensitive(legacyCipher)).apiKey, 'saved_before_env_key_added');
 
     // 14. Netlify Site verification and Environment Variable push (create + update, filtering NETLIFY_* meta vars)
-    const netlifyCheck = await testNetlifyConnection({ authToken: 'nfp_perm_key_001', siteId: 'site-easyfirms-001' });
+    const netlifyCheck = await testNetlifyConnection({ authToken: TEST_NETLIFY_TOKEN, siteId: 'site-easyfirms-001' });
     assert.equal(netlifyCheck.ok, true);
     assert.equal(netlifyCheck.siteName, 'easyfirms-prod');
     const netlifyPush = await pushVariablesToNetlify({

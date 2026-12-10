@@ -3518,7 +3518,7 @@ export function AccountIntegrationsPage() {
                   type="password"
                   value={brevoForm.apiKey}
                   onChange={(e) => setBrevoForm({ ...brevoForm, apiKey: e.target.value })}
-                  placeholder="xkeysib-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                  placeholder="Paste your Brevo API v3 key"
                   className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg bg-transparent font-mono"
                 />
               </div>
@@ -3571,7 +3571,7 @@ export function AccountIntegrationsPage() {
                       required
                       value={brevoForm.smtpPass}
                       onChange={(e) => setBrevoForm({ ...brevoForm, smtpPass: e.target.value })}
-                      placeholder="xsmtpsib-xxxxxxxxxxxxxxxx"
+                      placeholder="Paste your Brevo SMTP key"
                       className="w-full px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg bg-transparent font-mono"
                     />
                   </div>

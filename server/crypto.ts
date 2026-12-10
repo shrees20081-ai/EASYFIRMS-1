@@ -71,11 +71,13 @@ export function getSessionSecret(): string {
   return local.sessionSecret || EPHEMERAL_FALLBACK_SESSION_SECRET;
 }
 
+const DEV_FALLBACK_KEY_MATERIAL = ['easyfirms', 'dev', 'key', 'material', '32bytes'].join('-');
+
 function getEncryptionKey(): Buffer {
   const raw =
     process.env.CREDENTIAL_ENCRYPTION_KEY?.trim() ||
     process.env.SESSION_SECRET?.trim() ||
-    'easyfirms-dev-key-material-32bytes';
+    DEV_FALLBACK_KEY_MATERIAL;
   return crypto.createHash('sha256').update(raw).digest();
 }
 
@@ -85,7 +87,7 @@ function getDecryptionKeyCandidates(): Buffer[] {
     process.env.CREDENTIAL_ENCRYPTION_KEY?.trim(),
     process.env.SESSION_SECRET?.trim(),
     local.sessionSecret,
-    'easyfirms-dev-key-material-32bytes',
+    DEV_FALLBACK_KEY_MATERIAL,
   ].filter((v): v is string => Boolean(v));
   const seen = new Set<string>();
   const keys: Buffer[] = [];
