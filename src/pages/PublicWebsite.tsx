@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Database,
+  Download,
   FileCheck2,
   FileSpreadsheet,
   FolderLock,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from 'motion/react';
 import { api, formatINR } from '../lib/api';
+import { detectDesktopPlatform, executeDirectInstallerDownload, type DesktopTargetPlatform } from '../lib/desktopDownload';
 import { HOME_FAQS, HomeFaqCategory } from '../lib/seo';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../components/ui/SharedUI';
@@ -450,6 +452,7 @@ export function PublicFooter() {
             <li><Link to="/ca-software-ahmedabad" className="hover:text-white transition-colors">CA Software Ahmedabad</Link></li>
             <li><Link to="/pms" className="hover:text-white transition-colors">EASYFIRMS PMS Overview</Link></li>
             <li><Link to="/books" className="hover:text-white transition-colors">Books Roadmap</Link></li>
+            <li><Link to="/download" className="hover:text-white transition-colors">Desktop App (Win &amp; Mac)</Link></li>
             <li><Link to="/websites" className="hover:text-white transition-colors">CA Firm Websites</Link></li>
             <li><Link to="/faq" className="hover:text-white transition-colors">FAQ</Link></li>
           </ul>
@@ -490,6 +493,31 @@ export function HomePage() {
   const { notify } = useToast();
   const navigate = useNavigate();
   const reduced = useReducedMotion();
+  const detectedDesktopOs = useMemo(() => detectDesktopPlatform(), []);
+
+  const [desktopDownloading, setDesktopDownloading] = useState(false);
+
+  const handleDesktopDirectDownload = async (platform: DesktopTargetPlatform = detectedDesktopOs) => {
+    if (desktopDownloading) return;
+    setDesktopDownloading(true);
+    try {
+      const result = await executeDirectInstallerDownload(platform);
+      if (result.started) {
+        notify(
+          `Downloading ${result.fileName} — open after download for 1-click setup (auto-launches in under 2 mins).`,
+          'success',
+        );
+      } else {
+        notify(
+          `No published ${platform === 'mac' ? '.dmg' : '.exe'} release is linked yet. Opening release setup guide.`,
+          'info',
+        );
+        navigate(result.setupPath || '/download?setup=1');
+      }
+    } finally {
+      setDesktopDownloading(false);
+    }
+  };
 
   const [activeShowcaseTab, setActiveShowcaseTab] = useState<ShowcaseTabId>('tasks');
   const [activeCalcTab, setActiveCalcTab] = useState<CalculatorTabId>('gst');
@@ -789,7 +817,7 @@ export function HomePage() {
                   Automate GST QRMP, Income Tax, TDS &amp; MCA tasks, lock client portal logins in an AES-256 vault, track DSC expiries, and bill retainers—at flat ₹4,999/yr with zero per-user penalty.
                 </p>
 
-                <div className="mt-7 flex flex-wrap items-center gap-3.5">
+                <div className="mt-7 flex flex-wrap items-center gap-3">
                   <Link
                     to={user ? '/pms/dashboard' : '/register'}
                     className="px-6 py-3.5 bg-[#2563EB] hover:bg-blue-700 text-white text-sm font-semibold rounded-xl shadow-sm shadow-blue-600/20 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
@@ -799,11 +827,52 @@ export function HomePage() {
                   </Link>
                   <button
                     type="button"
+                    onClick={() => handleDesktopDirectDownload(detectedDesktopOs)}
+                    disabled={desktopDownloading}
+                    className="px-5 py-3.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 text-[#0F172A] dark:text-white text-sm font-semibold rounded-xl transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                    <span>
+                      {desktopDownloading
+                        ? 'Checking Installer...'
+                        : `Download for Desktop (${detectedDesktopOs === 'mac' ? 'Mac' : 'Windows'})`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={scrollToDemo}
                     className="px-5 py-3.5 border border-emerald-600/35 dark:border-emerald-500/40 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-100/80 dark:hover:bg-emerald-950/50 text-[#059669] dark:text-emerald-300 text-sm font-semibold rounded-xl transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                   >
                     Book 15-Min Live Demo
                   </button>
+                </div>
+
+                <div className="mt-3.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+                  <span>Direct desktop download:</span>
+                  <button
+                    type="button"
+                    onClick={() => handleDesktopDirectDownload('windows')}
+                    disabled={desktopDownloading}
+                    className="font-semibold text-[#0F172A] dark:text-slate-200 hover:text-[#2563EB] dark:hover:text-blue-400 underline-offset-4 hover:underline transition-colors whitespace-nowrap disabled:opacity-60"
+                  >
+                    Windows (.exe)
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => handleDesktopDirectDownload('mac')}
+                    disabled={desktopDownloading}
+                    className="font-semibold text-[#0F172A] dark:text-slate-200 hover:text-[#2563EB] dark:hover:text-blue-400 underline-offset-4 hover:underline transition-colors whitespace-nowrap disabled:opacity-60"
+                  >
+                    macOS (.dmg)
+                  </button>
+                  <span aria-hidden="true">·</span>
+                  <Link
+                    to="/download"
+                    className="text-slate-600 dark:text-slate-300 hover:text-[#2563EB] dark:hover:text-blue-400 underline-offset-4 hover:underline transition-colors whitespace-nowrap"
+                  >
+                    All desktop options
+                  </Link>
                 </div>
 
                 <div className="mt-7 pt-5 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-medium text-slate-600 dark:text-slate-300">

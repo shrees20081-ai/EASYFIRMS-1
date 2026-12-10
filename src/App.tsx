@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ToastProvider, LoadingSpinner, ErrorBoundary } from './components/ui/SharedUI';
 import { ContactPage, GstCalculatorsPage, HomePage, PricingPage, StaticPublicInfoPage } from './pages/PublicWebsite';
+import DesktopDownloadPage from './pages/DesktopDownloadPage';
 import { PrivacyPolicyPage, RefundPolicyPage, TermsConditionsPage } from './pages/LegalPages';
 import {
   CaFirmBillingSoftwarePage,
@@ -199,6 +200,8 @@ export default function App() {
             <Route path="/tools" element={<StaticPublicInfoPage />} />
             <Route path="/faq" element={<StaticPublicInfoPage />} />
             <Route path="/support" element={<StaticPublicInfoPage />} />
+            <Route path="/download" element={<DesktopDownloadPage />} />
+            <Route path="/desktop-app" element={<Navigate to="/download" replace />} />
             <Route path="/privacy" element={<PrivacyPolicyPage />} />
             <Route path="/terms" element={<TermsConditionsPage />} />
             <Route path="/refund-policy" element={<RefundPolicyPage />} />

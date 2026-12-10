@@ -388,6 +388,18 @@ function getRouteSeo(pathname: string, origin: string): RouteSeoSpec {
       title: 'Contact EASYFIRMS (+91 98239 94723) – Demo & Support',
       description: 'Get direct help migrating your Excel client master and configuring your EASYFIRMS practice workspace.',
     },
+    '/download': {
+      title: 'Download EASYFIRMS Desktop App for Windows & macOS',
+      description:
+        'Download EASYFIRMS Desktop (.exe for Windows and .dmg for macOS) with live cloud sync, system tray, auto-launch, and full PMS & Books Cloud access.',
+      keywords:
+        'EASYFIRMS desktop app, EASYFIRMS Windows download, EASYFIRMS Mac download, CA practice software desktop app',
+    },
+    '/desktop-app': {
+      title: 'Download EASYFIRMS Desktop App for Windows & macOS',
+      description:
+        'Download EASYFIRMS Desktop (.exe for Windows and .dmg for macOS) with live cloud sync, system tray, auto-launch, and full PMS & Books Cloud access.',
+    },
     '/privacy': {
       title: 'Privacy Policy | EasyFirms (EASYFIRM Softwares)',
       description:

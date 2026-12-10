@@ -7,3 +7,9 @@ coverage/
 .env*
 !.env.example
 data/
+desktop/node_modules/
+desktop/dist-electron/
+desktop/app-dist/
+desktop/release/
+desktop/cloudflare/
+desktop/build-resources/

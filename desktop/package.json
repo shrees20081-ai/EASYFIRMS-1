@@ -1,0 +1,36 @@
+{
+  "name": "easyfirms-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "EASYFIRMS Desktop App for Windows and macOS — Full Practice Management & Books Cloud",
+  "main": "dist-electron/main.cjs",
+  "author": "EASYFIRM Softwares",
+  "license": "UNLICENSED",
+  "scripts": {
+    "build:icons": "node scripts/generate-icons.mjs",
+    "build:main": "node scripts/build-electron.mjs",
+    "dev": "npm run build:main && electron .",
+    "pack:dir": "npm run build:main && electron-builder --dir",
+    "dist:win": "npm run build:main && electron-builder --win --x64",
+    "dist:mac": "npm run build:main && electron-builder --mac --universal"
+  },
+  "dependencies": {
+    "@google/genai": "^3.9.0",
+    "better-sqlite3": "^13.2.0",
+    "cookie-parser": "^1.4.7",
+    "dotenv": "^17.2.3",
+    "express": "^4.21.2",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.6",
+    "qrcode": "^1.5.4",
+    "read-excel-file": "^9.3.25",
+    "serverless-http": "^4.0.0",
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2"
+  }
+}

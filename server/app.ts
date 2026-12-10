@@ -23,6 +23,7 @@ import extensionRoutes from './routes/extension';
 import aiStudioRoutes from './routes/aiStudio';
 import booksRoutes from './routes/books';
 import dpdpRoutes from './routes/dpdp';
+import desktopDownloadRoutes from './routes/desktopDownload';
 import { ensureDemoBooksWorkspace } from './booksDb';
 import {
   commitBooksDatabaseSnapshot,
@@ -164,6 +165,7 @@ app.use('/api/v1', pmsOpsRoutes);
 app.use('/api/v1', extensionRoutes);
 app.use('/api/v1', aiStudioRoutes);
 app.use('/api/v1', dpdpRoutes);
+app.use('/api/v1', desktopDownloadRoutes);
 app.use('/api/v1/books', booksRoutes);
 
 app.use('/api', (_req, res) => {

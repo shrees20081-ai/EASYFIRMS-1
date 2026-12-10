@@ -38,6 +38,7 @@ export const SITEMAP_PUBLIC_ROUTES: Array<{ path: string; changefreq: string; pr
   { path: '/faq', changefreq: 'monthly', priority: '0.7' },
   { path: '/support', changefreq: 'monthly', priority: '0.6' },
   { path: '/contact', changefreq: 'monthly', priority: '0.7' },
+  { path: '/download', changefreq: 'monthly', priority: '0.85' },
   { path: '/privacy', changefreq: 'yearly', priority: '0.4' },
   { path: '/terms', changefreq: 'yearly', priority: '0.4' },
   { path: '/refund-policy', changefreq: 'yearly', priority: '0.4' },
@@ -684,6 +685,13 @@ export function resolveSeoRouteMeta(rawPath: string, origin: string): SeoRouteMe
       title: 'Contact EASYFIRMS (+91 98239 94723) – Demo & Support',
       description: 'Call or WhatsApp +91 98239 94723 to book a 15-minute EASYFIRMS demo or migrate your CA practice Excel client master.',
       keywords: 'contact EASYFIRMS, book CA software demo, +91 98239 94723',
+    },
+    '/download': {
+      title: 'Download EASYFIRMS Desktop App for Windows & macOS',
+      description:
+        'Install EASYFIRMS Desktop (.exe for Windows and .dmg for macOS) with live cloud workspace sync, system tray, startup auto-launch, and native PDF downloads.',
+      keywords:
+        'EASYFIRMS desktop app, EASYFIRMS Windows installer, EASYFIRMS macOS dmg, CA desktop software India',
     },
     '/privacy': {
       title: 'Privacy Policy | EasyFirms (EASYFIRM Softwares)',

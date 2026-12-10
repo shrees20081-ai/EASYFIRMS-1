@@ -1,0 +1,52 @@
+appId: in.easyfirms.desktop
+productName: EASYFIRMS
+copyright: Copyright © 2026 EASYFIRM Softwares
+asar: true
+asarUnpack:
+  - node_modules/better-sqlite3/**
+  - cloudflare/migrations/**
+directories:
+  output: release
+  buildResources: build-resources
+files:
+  - dist-electron/**
+  - app-dist/**
+  - cloudflare/**
+  - package.json
+npmRebuild: true
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build-resources/icon.ico
+  artifactName: EASYFIRMS-Setup.${ext}
+nsis:
+  oneClick: true
+  perMachine: false
+  runAfterFinish: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: EASYFIRMS
+  uninstallDisplayName: EASYFIRMS
+mac:
+  target:
+    - target: dmg
+      arch:
+        - universal
+    - target: zip
+      arch:
+        - universal
+  icon: build-resources/icon.icns
+  category: public.app-category.business
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  artifactName: EASYFIRMS-mac-universal.${ext}
+dmg:
+  title: EASYFIRMS
+  icon: build-resources/icon.icns
+linux:
+  target:
+    - AppImage
+  icon: build-resources/icon.png
+  category: Office

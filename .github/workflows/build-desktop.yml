@@ -1,0 +1,287 @@
+name: Build EASYFIRMS Desktop Apps (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish installers to GitHub Releases (requires tag or creates v1.0.0-desktop)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            dist_script: dist:win
+          - os: macos-latest
+            platform: macos
+            dist_script: dist:mac
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install root web dependencies
+        run: npm ci --legacy-peer-deps --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Install desktop Electron dependencies
+        run: npm --prefix desktop install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build EASYFIRMS web bundle for desktop
+        env:
+          VITE_API_BASE_URL: ""
+          VITE_PUBLIC_SITE_URL: ${{ vars.VITE_PUBLIC_SITE_URL || 'https://easyfirms.netlify.app' }}
+          VITE_DESKTOP_RELEASES_URL: https://github.com/${{ github.repository }}/releases/latest
+        run: npm run build
+
+      - name: Package ${{ matrix.platform }} desktop installer
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm --prefix desktop run ${{ matrix.dist_script }}
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: easyfirms-desktop-${{ matrix.platform }}
+          path: |
+            desktop/release/*.exe
+            desktop/release/*.dmg
+            desktop/release/*.zip
+            desktop/release/*.blockmap
+            desktop/release/*.yml
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    needs: build-desktop
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows & macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.0-desktop' }}
+          name: EASYFIRMS Desktop ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v1.0.0' }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/*.exe
+            release-artifacts/*.dmg
+            release-artifacts/*.zip
+            release-artifacts/*.blockmap
+            release-artifacts/*.yml
+
+      - name: Upload installers to Tigris (if configured)
+        env:
+          TRIGIS_ENDPOINT: ${{ secrets.DESKTOP_TRIGIS_ENDPOINT || secrets.TRIGIS_ENDPOINT }}
+          TRIGIS_ACCESS_KEY_ID: ${{ secrets.DESKTOP_TRIGIS_ACCESS_KEY_ID || secrets.TRIGIS_ACCESS_KEY_ID }}
+          TRIGIS_SECRET_ACCESS_KEY: ${{ secrets.DESKTOP_TRIGIS_SECRET_ACCESS_KEY || secrets.TRIGIS_SECRET_ACCESS_KEY }}
+          TRIGIS_BUCKET: ${{ secrets.DESKTOP_TRIGIS_BUCKET || secrets.TRIGIS_BUCKET }}
+          TRIGIS_REGION: ${{ secrets.DESKTOP_TRIGIS_REGION || secrets.TRIGIS_REGION }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const crypto = require('crypto');
+
+          const accessKeyId = (process.env.TRIGIS_ACCESS_KEY_ID || '').trim();
+          const secretAccessKey = (process.env.TRIGIS_SECRET_ACCESS_KEY || '').trim();
+          const bucket = (process.env.TRIGIS_BUCKET || '').trim();
+          const rawEndpoint = (process.env.TRIGIS_ENDPOINT || 'https://t3.storage.dev').trim().replace(/\/+$/, '');
+          const region = (process.env.TRIGIS_REGION || 'auto').trim() || 'auto';
+
+          if (!accessKeyId || !secretAccessKey || !bucket) {
+            console.log('Tigris secrets not configured; skipping Tigris installer upload.');
+            process.exit(0);
+          }
+
+          function hmac(key, data) {
+            return crypto.createHmac('sha256', key).update(data, 'utf8').digest();
+          }
+          function sha256(buf) {
+            return crypto.createHash('sha256').update(buf).digest('hex');
+          }
+
+          async function putWithStyle(body, objectKey, contentType, style) {
+            const ep = new URL(/^https?:\/\//i.test(rawEndpoint) ? rawEndpoint : `https://${rawEndpoint}`);
+            const host = style === 'virtual-hosted' ? `${bucket}.${ep.host}` : ep.host;
+            const canonicalUri = style === 'virtual-hosted' ? `/${objectKey}` : `/${bucket}/${objectKey}`;
+            const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
+            const dateStamp = amzDate.slice(0, 8);
+            const payloadHash = sha256(body);
+            const canonicalHeaders =
+              `content-type:${contentType}\n` +
+              `host:${host}\n` +
+              `x-amz-content-sha256:${payloadHash}\n` +
+              `x-amz-date:${amzDate}\n`;
+            const signedHeaders = 'content-type;host;x-amz-content-sha256;x-amz-date';
+            const canonicalRequest = ['PUT', canonicalUri, '', canonicalHeaders, signedHeaders, payloadHash].join('\n');
+            const scope = `${dateStamp}/${region}/s3/aws4_request`;
+            const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256(canonicalRequest)].join('\n');
+            const kDate = hmac(`AWS4${secretAccessKey}`, dateStamp);
+            const kRegion = hmac(kDate, region);
+            const kService = hmac(kRegion, 's3');
+            const kSigning = hmac(kService, 'aws4_request');
+            const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+            const authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+            return fetch(`https://${host}${canonicalUri}`, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': contentType,
+                'x-amz-content-sha256': payloadHash,
+                'x-amz-date': amzDate,
+                Authorization: authorization,
+              },
+              body,
+            });
+          }
+
+          async function uploadFile(localPath, objectKey, contentType) {
+            const body = fs.readFileSync(localPath);
+            let res = await putWithStyle(body, objectKey, contentType, 'virtual-hosted');
+            if (!res.ok && [400, 403, 404, 405].includes(res.status)) {
+              res = await putWithStyle(body, objectKey, contentType, 'path-style');
+            }
+            if (!res.ok) {
+              const txt = await res.text().catch(() => '');
+              throw new Error(`Tigris upload failed for ${objectKey}: HTTP ${res.status} ${txt}`);
+            }
+            console.log(`Uploaded ${objectKey} (${body.length} bytes) to Tigris bucket ${bucket}`);
+          }
+
+          (async () => {
+            const dir = path.resolve('release-artifacts');
+            const targets = [
+              { file: 'EASYFIRMS-Setup.exe', key: 'desktop/EASYFIRMS-Setup.exe', type: 'application/vnd.microsoft.portable-executable' },
+              { file: 'EASYFIRMS-mac-universal.dmg', key: 'desktop/EASYFIRMS-mac-universal.dmg', type: 'application/x-apple-diskimage' },
+            ];
+            for (const t of targets) {
+              const full = path.join(dir, t.file);
+              if (fs.existsSync(full)) {
+                await uploadFile(full, t.key, t.type);
+              }
+            }
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+
+
+      - name: Upload installers to Cloudflare R2 (if configured)
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const crypto = require('crypto');
+
+          const accountId = (process.env.R2_ACCOUNT_ID || '').trim();
+          const accessKeyId = (process.env.R2_ACCESS_KEY_ID || '').trim();
+          const secretAccessKey = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
+          const bucket = (process.env.R2_BUCKET_NAME || '').trim();
+
+          if (!accountId || !accessKeyId || !secretAccessKey || !bucket) {
+            console.log('Cloudflare R2 secrets not configured; skipping R2 installer upload.');
+            process.exit(0);
+          }
+
+          function hmac(key, data) {
+            return crypto.createHmac('sha256', key).update(data, 'utf8').digest();
+          }
+          function sha256(buf) {
+            return crypto.createHash('sha256').update(buf).digest('hex');
+          }
+
+          async function uploadFile(localPath, objectKey, contentType) {
+            const body = fs.readFileSync(localPath);
+            const host = `${accountId}.r2.cloudflarestorage.com`;
+            const canonicalUri = `/${bucket}/${objectKey}`;
+            const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
+            const dateStamp = amzDate.slice(0, 8);
+            const payloadHash = sha256(body);
+            const canonicalHeaders =
+              `content-type:${contentType}\n` +
+              `host:${host}\n` +
+              `x-amz-content-sha256:${payloadHash}\n` +
+              `x-amz-date:${amzDate}\n`;
+            const signedHeaders = 'content-type;host;x-amz-content-sha256;x-amz-date';
+            const canonicalRequest = ['PUT', canonicalUri, '', canonicalHeaders, signedHeaders, payloadHash].join('\n');
+            const scope = `${dateStamp}/auto/s3/aws4_request`;
+            const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256(canonicalRequest)].join('\n');
+            const kDate = hmac(`AWS4${secretAccessKey}`, dateStamp);
+            const kRegion = hmac(kDate, 'auto');
+            const kService = hmac(kRegion, 's3');
+            const kSigning = hmac(kService, 'aws4_request');
+            const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+            const authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+            const res = await fetch(`https://${host}${canonicalUri}`, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': contentType,
+                'x-amz-content-sha256': payloadHash,
+                'x-amz-date': amzDate,
+                Authorization: authorization,
+              },
+              body,
+            });
+            if (!res.ok) {
+              const txt = await res.text().catch(() => '');
+              throw new Error(`R2 upload failed for ${objectKey}: HTTP ${res.status} ${txt}`);
+            }
+            console.log(`Uploaded ${objectKey} (${body.length} bytes) to R2 bucket ${bucket}`);
+          }
+
+          (async () => {
+            const dir = path.resolve('release-artifacts');
+            const targets = [
+              { file: 'EASYFIRMS-Setup.exe', key: 'desktop/EASYFIRMS-Setup.exe', type: 'application/vnd.microsoft.portable-executable' },
+              { file: 'EASYFIRMS-mac-universal.dmg', key: 'desktop/EASYFIRMS-mac-universal.dmg', type: 'application/x-apple-diskimage' },
+            ];
+            for (const t of targets) {
+              const full = path.join(dir, t.file);
+              if (fs.existsSync(full)) {
+                await uploadFile(full, t.key, t.type);
+              }
+            }
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+

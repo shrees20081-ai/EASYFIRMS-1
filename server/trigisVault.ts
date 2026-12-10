@@ -168,7 +168,8 @@ async function signedS3RequestSingle(
   queryParams: Record<string, string> = {},
   body?: Buffer,
   contentType?: string,
-  timeoutMs = 10000
+  timeoutMs = 10000,
+  extraHeaders: Record<string, string> = {}
 ): Promise<Response> {
   const defaultEp =
     cfg.provider === 'Cloudflare R2' && cfg.accountId
@@ -221,6 +222,11 @@ async function signedS3RequestSingle(
   if (contentType) {
     headerMap['content-type'] = contentType;
   }
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    if (v !== undefined && v !== null && String(v).trim()) {
+      headerMap[k.toLowerCase()] = String(v).trim();
+    }
+  }
 
   const signedHeaderKeys = Object.keys(headerMap).sort();
   const canonicalHeaders = signedHeaderKeys.map((k) => `${k}:${headerMap[k].trim()}\n`).join('');
@@ -246,6 +252,11 @@ async function signedS3RequestSingle(
   if (contentType) {
     fetchHeaders['Content-Type'] = contentType;
   }
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    if (v !== undefined && v !== null && String(v).trim()) {
+      fetchHeaders[k] = String(v).trim();
+    }
+  }
 
   return fetch(urlStr, {
     method,
@@ -268,7 +279,8 @@ async function signedS3Request(
   queryParams: Record<string, string> = {},
   body?: Buffer,
   contentType?: string,
-  timeoutMs = 10000
+  timeoutMs = 10000,
+  extraHeaders: Record<string, string> = {}
 ): Promise<{ res: Response; style: 'virtual-hosted' | 'path-style' }> {
   const styles = resolveStyleCandidates(cfg.addressingStyle);
   let lastRes: Response | null = null;
@@ -278,7 +290,17 @@ async function signedS3Request(
   for (let i = 0; i < styles.length; i++) {
     const style = styles[i];
     try {
-      const res = await signedS3RequestSingle(cfg, style, method, objectKey, queryParams, body, contentType, timeoutMs);
+      const res = await signedS3RequestSingle(
+        cfg,
+        style,
+        method,
+        objectKey,
+        queryParams,
+        body,
+        contentType,
+        timeoutMs,
+        extraHeaders
+      );
       if (res.ok) {
         return { res, style };
       }
@@ -541,3 +563,206 @@ export async function deleteVaultObject(
     await signedS3Request(cfg, 'DELETE', storageKey, {}, undefined, undefined, 8000).catch(() => undefined);
   }
 }
+
+export async function headRemoteS3Object(
+  cfg: S3StorageConfig,
+  objectKey: string
+): Promise<{
+  exists: boolean;
+  addressingStyle?: 'virtual-hosted' | 'path-style';
+  contentLength?: number;
+  lastModified?: string;
+}> {
+  try {
+    const { res, style } = await signedS3Request(cfg, 'HEAD', objectKey, {}, undefined, undefined, 6000);
+    if (res.ok) {
+      const lenRaw = Number(res.headers.get('content-length') || 0);
+      const lastModified = res.headers.get('last-modified') || undefined;
+      return {
+        exists: true,
+        addressingStyle: style,
+        contentLength: Number.isFinite(lenRaw) && lenRaw > 0 ? lenRaw : undefined,
+        lastModified,
+      };
+    }
+    return { exists: false };
+  } catch {
+    return { exists: false };
+  }
+}
+
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function createPresignedS3MethodUrl(
+  cfg: S3StorageConfig,
+  method: 'GET' | 'PUT',
+  objectKey: string,
+  expiresSeconds = 300,
+  downloadFilename?: string
+): string {
+  const defaultEp =
+    cfg.provider === 'Cloudflare R2' && cfg.accountId
+      ? `https://${cfg.accountId}.r2.cloudflarestorage.com`
+      : DEFAULT_TRIGIS_ENDPOINT;
+  const bucket = cfg.bucket.trim();
+  const baseEndpoint = normalizeBaseEndpointForBucket(cfg.endpoint, defaultEp, bucket);
+  const region = (cfg.region || 'auto').trim() || 'auto';
+
+  const baseUrl = new URL(baseEndpoint);
+  const basePath = baseUrl.pathname.replace(/\/+$/, '');
+  const rawKeyPart = `/${objectKey.replace(/^\/+/, '')}`;
+  const style: 'virtual-hosted' | 'path-style' =
+    cfg.addressingStyle === 'path-style' ? 'path-style' : 'virtual-hosted';
+
+  let targetOrigin: string;
+  let targetHostHeader: string;
+  let fullPath: string;
+
+  if (style === 'virtual-hosted') {
+    const vhHost = `${bucket}.${baseUrl.hostname}`;
+    const safeVhBase = normalizeSafeS3Endpoint(
+      `${baseUrl.protocol}//${vhHost}${baseUrl.port ? `:${baseUrl.port}` : ''}`,
+      defaultEp
+    );
+    const vhUrl = new URL(safeVhBase);
+    targetOrigin = vhUrl.origin;
+    targetHostHeader = vhUrl.host;
+    fullPath = encodeS3Path((basePath || '') + rawKeyPart);
+  } else {
+    targetOrigin = baseUrl.origin;
+    targetHostHeader = baseUrl.host;
+    fullPath = encodeS3Path(`${basePath}/${bucket}${rawKeyPart}`);
+  }
+
+  const amzDate = new Date().toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const credentialScope = `${dateStamp}/${region}/s3/aws4_request`;
+  const clampedExpires = Math.max(60, Math.min(604800, Math.round(expiresSeconds)));
+
+  const queryParams: Record<string, string> = {
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${cfg.accessKeyId.trim()}/${credentialScope}`,
+    'X-Amz-Date': amzDate,
+    'X-Amz-Expires': String(clampedExpires),
+    'X-Amz-SignedHeaders': 'host',
+  };
+  if (method === 'GET' && downloadFilename) {
+    const safeFilename = downloadFilename.replace(/["\\\r\n]/g, '');
+    if (safeFilename) {
+      queryParams['response-content-disposition'] = `attachment; filename="${safeFilename}"`;
+    }
+  }
+
+  const canonicalQuery = Object.keys(queryParams)
+    .sort()
+    .map((k) => `${encodeRfc3986(k)}=${encodeRfc3986(queryParams[k])}`)
+    .join('&');
+
+  const canonicalHeaders = `host:${targetHostHeader}\n`;
+  const signedHeaders = 'host';
+  const canonicalRequest = [method, fullPath, canonicalQuery, canonicalHeaders, signedHeaders, 'UNSIGNED-PAYLOAD'].join(
+    '\n'
+  );
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, credentialScope, sha256Hex(canonicalRequest)].join('\n');
+
+  const kDate = hmacSha256(`AWS4${cfg.secretAccessKey.trim()}`, dateStamp);
+  const kRegion = hmacSha256(kDate, region);
+  const kService = hmacSha256(kRegion, 's3');
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
+
+  return `${targetOrigin}${fullPath}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+export function createPresignedS3GetUrl(
+  cfg: S3StorageConfig,
+  objectKey: string,
+  expiresSeconds = 300,
+  downloadFilename?: string
+): string {
+  return createPresignedS3MethodUrl(cfg, 'GET', objectKey, expiresSeconds, downloadFilename);
+}
+
+export function createPresignedS3PutUrl(
+  cfg: S3StorageConfig,
+  objectKey: string,
+  expiresSeconds = 600
+): string {
+  return createPresignedS3MethodUrl(cfg, 'PUT', objectKey, expiresSeconds);
+}
+
+function escapeXmlValue(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export async function ensureS3BucketCorsForOrigin(
+  cfg: S3StorageConfig,
+  allowedOrigin: string
+): Promise<{ ok: boolean; error?: string }> {
+  let originToUse = '*';
+  try {
+    const parsed = new URL(allowedOrigin);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      originToUse = parsed.origin;
+    }
+  } catch {
+    originToUse = '*';
+  }
+
+  try {
+    const existingRes = await signedS3Request(cfg, 'GET', null, { cors: '' }, undefined, undefined, 5000);
+    if (existingRes.res.ok) {
+      const xml = await existingRes.res.text().catch(() => '');
+      if (
+        (xml.includes(`<AllowedOrigin>${originToUse}</AllowedOrigin>`) ||
+          xml.includes('<AllowedOrigin>*</AllowedOrigin>')) &&
+        xml.includes('<AllowedMethod>PUT</AllowedMethod>')
+      ) {
+        return { ok: true };
+      }
+    }
+
+    const corsXml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<CORSConfiguration>',
+      '  <CORSRule>',
+      `    <AllowedOrigin>${escapeXmlValue(originToUse)}</AllowedOrigin>`,
+      '    <AllowedMethod>GET</AllowedMethod>',
+      '    <AllowedMethod>HEAD</AllowedMethod>',
+      '    <AllowedMethod>PUT</AllowedMethod>',
+      '    <AllowedHeader>*</AllowedHeader>',
+      '    <ExposeHeader>ETag</ExposeHeader>',
+      '    <MaxAgeSeconds>3600</MaxAgeSeconds>',
+      '  </CORSRule>',
+      '</CORSConfiguration>',
+    ].join('\n');
+
+    const bodyBuf = Buffer.from(corsXml, 'utf8');
+    const contentMd5 = crypto.createHash('md5').update(bodyBuf).digest('base64');
+    const putRes = await signedS3Request(
+      cfg,
+      'PUT',
+      null,
+      { cors: '' },
+      bodyBuf,
+      'application/xml',
+      7000,
+      { 'Content-MD5': contentMd5 }
+    );
+    if (putRes.res.ok) {
+      return { ok: true };
+    }
+    const errTxt = await putRes.res.text().catch(() => '');
+    return { ok: false, error: errTxt || `HTTP ${putRes.res.status}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'CORS setup failed' };
+  }
+}
+

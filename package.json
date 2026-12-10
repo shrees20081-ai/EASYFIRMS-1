@@ -13,7 +13,12 @@
     "build:infinityfree": "node -e \"process.env.VITE_API_BASE_URL=process.env.VITE_API_BASE_URL||'https://easyfirms-production.up.railway.app';process.env.VITE_PUBLIC_SITE_URL=process.env.VITE_PUBLIC_SITE_URL||'https://easyfirm.rf.gd';require('child_process').execSync('npx vite build',{stdio:'inherit'})\"",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "desktop:install": "npm --prefix desktop install --legacy-peer-deps --no-audit --no-fund",
+    "desktop:build:main": "npm run build && npm --prefix desktop run build:main",
+    "desktop:dev": "npm run build && npm --prefix desktop run dev",
+    "desktop:build:win": "npm run build && npm --prefix desktop run dist:win",
+    "desktop:build:mac": "npm run build && npm --prefix desktop run dist:mac"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
