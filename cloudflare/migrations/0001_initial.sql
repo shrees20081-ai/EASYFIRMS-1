@@ -841,5 +841,3 @@ CREATE TABLE IF NOT EXISTS dpdp_breach_incidents (
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-
-

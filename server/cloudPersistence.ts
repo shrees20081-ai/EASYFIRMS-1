@@ -1,7 +1,9 @@
 import type { NextFunction, Request, Response } from 'express';
+import fs from 'fs';
+import path from 'path';
 import zlib from 'zlib';
-import { decryptSensitive, encryptSensitive } from './crypto';
-import { db, exportDatabaseBuffer, initDatabase, replaceDatabaseFromBuffer } from './db';
+import { decryptSensitive, encryptSensitive, getLocalDataDir, isServerlessRuntime } from './crypto';
+import { db, exportDatabaseBuffer, initDatabase, isLocalFileSqliteActive, replaceDatabaseFromBuffer } from './db';
 import {
   type CloudflareD1Config,
   getEnvCloudflareD1Config,
@@ -25,6 +27,8 @@ import {
 
 export const MASTER_DB_GZ_KEY = 'platform/_database/easyfirms-master.db.gz';
 export const PLATFORM_SECRETS_VAULT_KEY = 'platform/_secrets/easyfirms-platform-secrets.enc';
+const DELETED_KEYS_META_KEY = 'deleted_integration_key_ids';
+const LOCAL_VAULT_FILENAME = 'platform-secrets-vault.enc';
 
 export interface CloudPersistenceSnapshotResult {
   ok: boolean;
@@ -217,16 +221,17 @@ function updateIntegrationKeyState(
   usedBytesDelta = 0
 ) {
   if (!keyId) return;
-  const keyRow = db.prepare('SELECT firm_id, provider FROM integration_keys WHERE id = ?').get(keyId) as
-    | { firm_id: string; provider: string }
-    | undefined;
+  const keyRow = db
+    .prepare("SELECT firm_id, provider, COALESCE(assignment_scope, 'free_trial') as assignment_scope, COALESCE(assigned_firm_id, '') as assigned_firm_id FROM integration_keys WHERE id = ?")
+    .get(keyId) as { firm_id: string; provider: string; assignment_scope: string; assigned_firm_id: string } | undefined;
   if (!keyRow) return;
 
   if (isActive) {
-    db.prepare('UPDATE integration_keys SET is_active = 0 WHERE firm_id = ? AND provider = ?').run(
-      keyRow.firm_id,
-      keyRow.provider
-    );
+    db.prepare(
+      `UPDATE integration_keys
+       SET is_active = 0
+       WHERE provider = ? AND COALESCE(assignment_scope, 'free_trial') = ? AND COALESCE(assigned_firm_id, '') = ?`
+    ).run(keyRow.provider, keyRow.assignment_scope, keyRow.assigned_firm_id);
   }
 
   db.prepare(
@@ -304,6 +309,7 @@ function dedupeD1Configs(list: CloudflareD1Config[]): CloudflareD1Config[] {
 interface ParsedPlatformVault {
   version: number;
   updatedAt: string;
+  deleted_integration_key_ids?: string[];
   superadmin?: { id: string; password_hash: string } | null;
   platform_secrets_meta?: Array<{ key: string; value: string; updated_at?: string }>;
   firms?: any[];
@@ -313,56 +319,144 @@ interface ParsedPlatformVault {
   famgateway_integrations?: any[];
 }
 
+function getLocalEncryptedVaultPath(): string | null {
+  const dir = getLocalDataDir();
+  return dir ? path.join(dir, LOCAL_VAULT_FILENAME) : null;
+}
+
+export function getDeletedIntegrationKeyIds(): Set<string> {
+  try {
+    const row = db
+      .prepare('SELECT value FROM platform_secrets_meta WHERE key = ?')
+      .get(DELETED_KEYS_META_KEY) as { value?: string } | undefined;
+    if (!row?.value) return new Set();
+    const parsed = JSON.parse(row.value);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.map((v) => String(v || '').trim()).filter(Boolean));
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveDeletedIntegrationKeyIds(ids: Iterable<string>): string[] {
+  const list = Array.from(new Set(Array.from(ids).map((v) => String(v || '').trim()).filter(Boolean))).slice(-500);
+  db.prepare(
+    "INSERT OR REPLACE INTO platform_secrets_meta (key, value, updated_at) VALUES (?, ?, datetime('now'))"
+  ).run(DELETED_KEYS_META_KEY, JSON.stringify(list));
+  return list;
+}
+
+export function recordDeletedIntegrationKeyId(keyId: string): void {
+  const cleanId = String(keyId || '').trim();
+  if (!cleanId) return;
+  const set = getDeletedIntegrationKeyIds();
+  set.add(cleanId);
+  saveDeletedIntegrationKeyIds(set);
+  markPlatformSecretsUpdated();
+}
+
+export function clearDeletedIntegrationKeyId(keyId: string): void {
+  const cleanId = String(keyId || '').trim();
+  if (!cleanId) return;
+  const set = getDeletedIntegrationKeyIds();
+  if (set.delete(cleanId)) {
+    saveDeletedIntegrationKeyIds(set);
+  }
+}
+
+function captureCurrentDbVaultSnapshot(): ParsedPlatformVault {
+  const saUser = db
+    .prepare("SELECT id, password_hash FROM users WHERE lower(email) = 'admin@easyfirms.in'")
+    .get() as { id: string; password_hash?: string } | undefined;
+
+  const existingVaultMeta = db
+    .prepare("SELECT value FROM platform_secrets_meta WHERE key = 'vault_updated_at'")
+    .get() as { value?: string } | undefined;
+  const updatedAt = existingVaultMeta?.value?.trim() || markPlatformSecretsUpdated();
+
+  const metaRows = db
+    .prepare('SELECT key, value, updated_at FROM platform_secrets_meta')
+    .all() as Array<{ key: string; value: string; updated_at: string }>;
+  const allKeys = db.prepare('SELECT * FROM integration_keys ORDER BY created_at ASC').all() as any[];
+  const allIntegrations = db.prepare('SELECT * FROM integrations ORDER BY provider ASC').all() as any[];
+  const deletedIds = Array.from(getDeletedIntegrationKeyIds());
+
+  const firmIdSet = new Set<string>();
+  for (const k of allKeys) {
+    if (k?.firm_id) firmIdSet.add(String(k.firm_id));
+    if (k?.assigned_firm_id) firmIdSet.add(String(k.assigned_firm_id));
+  }
+  for (const i of allIntegrations) {
+    if (i?.firm_id) firmIdSet.add(String(i.firm_id));
+  }
+  const firmIds = Array.from(firmIdSet);
+  const firmRefs =
+    firmIds.length > 0
+      ? (db
+          .prepare(
+            `SELECT id, name, firm_type, gstin, pan, city, phone, email, plan_code, trial_ends_at,
+                    storage_quota_mb, whatsapp_free_msgs_used, whatsapp_free_msgs_limit, created_at
+             FROM firms WHERE id IN (${firmIds.map(() => '?').join(', ')})`
+          )
+          .all(...firmIds) as any[])
+      : [];
+
+  return {
+    version: 3,
+    updatedAt,
+    deleted_integration_key_ids: deletedIds,
+    superadmin: saUser?.password_hash ? { id: saUser.id, password_hash: saUser.password_hash } : null,
+    platform_secrets_meta: metaRows,
+    firms: firmRefs,
+    integration_keys: allKeys,
+    integrations: allIntegrations,
+    famgateway_keys: allKeys.filter((k) => k.provider === 'FamGateway'),
+    famgateway_integrations: allIntegrations.filter((i) => i.provider === 'FamGateway'),
+  };
+}
+
+function writeLocalEncryptedVaultFile(encryptedText: string): boolean {
+  const vaultPath = getLocalEncryptedVaultPath();
+  if (!vaultPath || !encryptedText) return false;
+  try {
+    const tmpPath = `${vaultPath}.tmp`;
+    fs.writeFileSync(tmpPath, encryptedText, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, vaultPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readLocalEncryptedVaultCandidate(): ParsedPlatformVault | null {
+  const vaultPath = getLocalEncryptedVaultPath();
+  if (!vaultPath) return null;
+  try {
+    if (!fs.existsSync(vaultPath)) return null;
+    const raw = fs.readFileSync(vaultPath, 'utf8');
+    if (!raw.trim()) return null;
+    return parseEncryptedVaultEnvelope(raw);
+  } catch {
+    return null;
+  }
+}
+
 export async function syncPlatformSecretsToCloudVaultDetailed(): Promise<PlatformVaultSyncResult> {
   try {
-    const saUser = db
-      .prepare("SELECT id, password_hash FROM users WHERE lower(email) = 'admin@easyfirms.in'")
-      .get() as { id: string; password_hash?: string } | undefined;
-
-    const existingVaultMeta = db
-      .prepare("SELECT value FROM platform_secrets_meta WHERE key = 'vault_updated_at'")
-      .get() as { value?: string } | undefined;
-    const updatedAt = existingVaultMeta?.value?.trim() || markPlatformSecretsUpdated();
-
-    const metaRows = db
-      .prepare('SELECT key, value, updated_at FROM platform_secrets_meta')
-      .all() as Array<{ key: string; value: string; updated_at: string }>;
-    const allKeys = db.prepare('SELECT * FROM integration_keys ORDER BY created_at ASC').all() as any[];
-    const allIntegrations = db.prepare('SELECT * FROM integrations ORDER BY provider ASC').all() as any[];
-
-    const firmIdSet = new Set<string>();
-    for (const k of allKeys) {
-      if (k?.firm_id) firmIdSet.add(String(k.firm_id));
-      if (k?.assigned_firm_id) firmIdSet.add(String(k.assigned_firm_id));
+    // Safety: Before writing a vault snapshot, merge any remote vault keys first if local DB has zero keys and zero tombstones
+    const localCountRow = db.prepare('SELECT COUNT(*) as cnt FROM integration_keys').get() as { cnt: number };
+    const localCount = Number(localCountRow?.cnt || 0);
+    const localTombstones = getDeletedIntegrationKeyIds();
+    if (localCount === 0 && localTombstones.size === 0) {
+      await hydratePlatformSecretsFromCloud().catch(() => 0);
     }
-    for (const i of allIntegrations) {
-      if (i?.firm_id) firmIdSet.add(String(i.firm_id));
-    }
-    const firmIds = Array.from(firmIdSet);
-    const firmRefs =
-      firmIds.length > 0
-        ? (db
-            .prepare(
-              `SELECT id, name, firm_type, gstin, pan, city, phone, email, plan_code, trial_ends_at,
-                      storage_quota_mb, whatsapp_free_msgs_used, whatsapp_free_msgs_limit, created_at
-               FROM firms WHERE id IN (${firmIds.map(() => '?').join(', ')})`
-            )
-            .all(...firmIds) as any[])
-        : [];
 
-    const payload = JSON.stringify({
-      version: 2,
-      updatedAt,
-      superadmin: saUser?.password_hash ? { id: saUser.id, password_hash: saUser.password_hash } : null,
-      platform_secrets_meta: metaRows,
-      firms: firmRefs,
-      integration_keys: allKeys,
-      integrations: allIntegrations,
-      famgateway_keys: allKeys.filter((k) => k.provider === 'FamGateway'),
-      famgateway_integrations: allIntegrations.filter((i) => i.provider === 'FamGateway'),
-    });
-    const encryptedText = encryptSensitive(payload);
+    const snapshot = captureCurrentDbVaultSnapshot();
+    const encryptedText = encryptSensitive(JSON.stringify(snapshot));
     const encryptedBuf = Buffer.from(encryptedText, 'utf8');
+
+    // Always mirror encrypted vault to durable local disk when available
+    writeLocalEncryptedVaultFile(encryptedText);
 
     const s3Targets = dedupeS3Configs([
       ...parseAllProviderS3Keys('TrigisAPI', false),
@@ -383,7 +477,7 @@ export async function syncPlatformSecretsToCloudVaultDetailed(): Promise<Platfor
     }
 
     for (const d1Cfg of d1Targets) {
-      const res = await syncPlatformSecretsToD1(d1Cfg, encryptedText, updatedAt);
+      const res = await syncPlatformSecretsToD1(d1Cfg, encryptedText, snapshot.updatedAt);
       if (res.ok) {
         syncedTargets.push(`Cloudflare D1 (${d1Cfg.label || d1Cfg.databaseId.slice(0, 8)})`);
       } else if (res.error) {
@@ -466,129 +560,192 @@ function ensureFirmRefsPresent(firms?: any[]) {
   }
 }
 
-async function hydratePlatformSecretsFromCloud(): Promise<number> {
-  const s3Targets = dedupeS3Configs([
-    ...([getEnvTrigisConfig(), getEnvCloudflareR2Config()].filter(Boolean) as S3StorageConfig[]),
-    ...parseAllProviderS3Keys('TrigisAPI', false),
-    ...parseAllProviderS3Keys('Cloudflare R2', false),
-  ]);
-  const d1Targets = dedupeD1Configs([
-    ...([getEnvCloudflareD1Config()].filter(Boolean) as CloudflareD1Config[]),
-    ...parseAllCloudflareD1Keys(false),
-  ]);
-
-  if (s3Targets.length === 0 && d1Targets.length === 0) return 0;
-
-  const candidates: ParsedPlatformVault[] = [];
-
-  for (const cfg of s3Targets) {
-    try {
-      const res = await fetchVaultObjectDetailed(PLATFORM_SECRETS_VAULT_KEY, [cfg]);
-      if (!res.buffer || res.buffer.length === 0) continue;
-      const parsed = parseEncryptedVaultEnvelope(res.buffer.toString('utf8'));
-      if (parsed) candidates.push(parsed);
-    } catch {
-      // ignore failed S3 vault read
+function extractTombstonesFromVault(vault: ParsedPlatformVault): string[] {
+  const out = new Set<string>();
+  if (Array.isArray(vault.deleted_integration_key_ids)) {
+    for (const id of vault.deleted_integration_key_ids) {
+      const clean = String(id || '').trim();
+      if (clean) out.add(clean);
     }
   }
-
-  for (const d1Cfg of d1Targets) {
-    try {
-      const d1Vault = await hydratePlatformSecretsFromD1(d1Cfg);
-      if (!d1Vault.encryptedEnvelope) continue;
-      const parsed = parseEncryptedVaultEnvelope(d1Vault.encryptedEnvelope);
-      if (parsed) {
-        if (!parsed.updatedAt && d1Vault.updatedAt) parsed.updatedAt = d1Vault.updatedAt;
-        candidates.push(parsed);
+  if (Array.isArray(vault.platform_secrets_meta)) {
+    const row = vault.platform_secrets_meta.find((m) => m?.key === DELETED_KEYS_META_KEY);
+    if (row?.value) {
+      try {
+        const parsed = JSON.parse(row.value);
+        if (Array.isArray(parsed)) {
+          for (const id of parsed) {
+            const clean = String(id || '').trim();
+            if (clean) out.add(clean);
+          }
+        }
+      } catch {
+        // ignore malformed tombstone meta
       }
-    } catch {
-      // ignore failed D1 vault read
     }
   }
+  return Array.from(out);
+}
 
+function ensureFallbackFirmForOrphanKey(preferredFirmId?: string): string {
+  const clean = String(preferredFirmId || '').trim();
+  if (clean) {
+    const exists = db.prepare('SELECT id FROM firms WHERE id = ?').get(clean) as { id: string } | undefined;
+    if (exists) return exists.id;
+  }
+  const demo = db.prepare("SELECT id FROM firms WHERE id = 'firm_demo_shree'").get() as { id: string } | undefined;
+  if (demo) return demo.id;
+  const first = db.prepare('SELECT id FROM firms ORDER BY created_at ASC LIMIT 1').get() as { id: string } | undefined;
+  if (first) return first.id;
+  db.prepare(
+    `INSERT OR IGNORE INTO firms (id, name, firm_type, email, plan_code, storage_quota_mb, whatsapp_free_msgs_limit)
+     VALUES ('firm_demo_shree', 'EASYFIRMS Platform HQ', 'Chartered Accountants', 'admin@easyfirms.in', 'starter_annual', 3072, 90)`
+  ).run();
+  return 'firm_demo_shree';
+}
+
+/**
+ * Merges one or more decrypted platform vaults into the active database WITHOUT deleting
+ * any existing API keys except those explicitly recorded in `deleted_integration_key_ids`
+ * tombstones (created strictly by manual Super Admin deletion).
+ */
+function mergePlatformVaultCandidatesIntoDb(candidates: ParsedPlatformVault[]): number {
   if (candidates.length === 0) return 0;
 
-  candidates.sort((a, b) => {
-    const diff = toEpochMs(b.updatedAt) - toEpochMs(a.updatedAt);
+  // Sort oldest -> newest so newer updates win per-key, while all non-deleted keys union cleanly
+  const ordered = [...candidates].sort((a, b) => {
+    const diff = toEpochMs(a.updatedAt) - toEpochMs(b.updatedAt);
     if (diff !== 0) return diff;
-    return (b.version || 1) - (a.version || 1);
+    return (a.version || 1) - (b.version || 1);
   });
-  const bestVault = candidates[0];
 
-  const localVaultMeta = db
-    .prepare("SELECT value FROM platform_secrets_meta WHERE key = 'vault_updated_at'")
-    .get() as { value?: string } | undefined;
-  const localKeysRow = db.prepare('SELECT COUNT(*) as cnt FROM integration_keys').get() as { cnt: number };
-  const localKeysCount = Number(localKeysRow?.cnt || 0);
-  const localVaultMs = toEpochMs(localVaultMeta?.value);
-  const remoteVaultMs = toEpochMs(bestVault.updatedAt);
-
-  // If the hydrated master DB or current warm container already has the same or newer vault timestamp and keys, skip redundant re-apply
-  if (localKeysCount > 0 && localVaultMs > 0 && (remoteVaultMs === 0 || localVaultMs >= remoteVaultMs)) {
-    return localKeysCount;
-  }
-  const keepLocalKeys = localVaultMs > 0 && remoteVaultMs > 0 && localVaultMs > remoteVaultMs && localKeysCount > 0;
-
-  let restoredKeyCount = 0;
+  let mergedKeyCount = 0;
 
   db.transaction(() => {
-    if (Array.isArray(bestVault.platform_secrets_meta)) {
-      const stmt = db.prepare(
-        "INSERT OR REPLACE INTO platform_secrets_meta (key, value, updated_at) VALUES (?, ?, COALESCE(?, datetime('now')))"
-      );
-      for (const row of bestVault.platform_secrets_meta) {
-        if (!row?.key) continue;
-        if (keepLocalKeys && row.key === 'vault_updated_at') continue;
-        stmt.run(row.key, row.value ?? '', row.updated_at || null);
+    const combinedTombstones = getDeletedIntegrationKeyIds();
+    for (const v of ordered) {
+      for (const tid of extractTombstonesFromVault(v)) {
+        combinedTombstones.add(tid);
       }
     }
 
-    if (bestVault.superadmin?.password_hash) {
-      const existingSa = db
-        .prepare("SELECT id FROM users WHERE lower(email) = 'admin@easyfirms.in'")
-        .get() as { id: string } | undefined;
-      if (existingSa) {
-        db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
-          bestVault.superadmin.password_hash,
-          existingSa.id
-        );
-      } else {
-        db.prepare(
-          `INSERT INTO users (id, full_name, short_name, email, mobile, password_hash, email_verified, mobile_verified)
-           VALUES (?, 'Platform Super Admin', 'SA', 'admin@easyfirms.in', '', ?, 1, 1)`
-        ).run(bestVault.superadmin.id || 'user_superadmin', bestVault.superadmin.password_hash);
-      }
+    // Apply tombstones ONLY for keys explicitly deleted by Super Admin
+    for (const tid of combinedTombstones) {
+      db.prepare('DELETE FROM integration_keys WHERE id = ?').run(tid);
     }
 
-    if (keepLocalKeys) {
-      restoredKeyCount = localKeysCount;
-      return;
+    const existingRows = db.prepare('SELECT * FROM integration_keys').all() as any[];
+    const existingById = new Map<string, any>();
+    for (const r of existingRows) {
+      existingById.set(String(r.id), r);
     }
 
-    if (bestVault.version >= 2 && Array.isArray(bestVault.integration_keys)) {
-      ensureFirmRefsPresent(bestVault.firms);
+    const localMetaUpdatedAtMap = new Map<string, number>();
+    const metaRowsCurrent = db
+      .prepare('SELECT key, updated_at FROM platform_secrets_meta')
+      .all() as Array<{ key: string; updated_at?: string }>;
+    for (const m of metaRowsCurrent) {
+      localMetaUpdatedAtMap.set(m.key, toEpochMs(m.updated_at));
+    }
 
-      const vaultKeyIds = new Set(bestVault.integration_keys.map((k) => String(k?.id || '')).filter(Boolean));
-      const existingKeys = db.prepare('SELECT id FROM integration_keys').all() as Array<{ id: string }>;
-      for (const existing of existingKeys) {
-        if (!vaultKeyIds.has(existing.id)) {
-          db.prepare('DELETE FROM integration_keys WHERE id = ?').run(existing.id);
+    const upsertMeta = db.prepare(
+      "INSERT OR REPLACE INTO platform_secrets_meta (key, value, updated_at) VALUES (?, ?, COALESCE(?, datetime('now')))"
+    );
+    const upsertKey = db.prepare(
+      `INSERT OR REPLACE INTO integration_keys
+       (id, firm_id, provider, label, key_preview, endpoint_or_target, config_enc, is_active, status,
+        capacity_mb, used_bytes, assignment_scope, assigned_firm_id, last_tested_at, last_error, created_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const upsertInt = db.prepare(
+      `INSERT INTO integrations (id, firm_id, provider, status, config_enc, connected_by, last_tested_at, last_error)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(firm_id, provider) DO UPDATE SET
+         status = CASE WHEN excluded.status = 'Not connected' AND integrations.status = 'Connected' THEN integrations.status ELSE excluded.status END,
+         config_enc = CASE WHEN excluded.config_enc = '' AND integrations.config_enc != '' THEN integrations.config_enc ELSE excluded.config_enc END,
+         connected_by = COALESCE(NULLIF(excluded.connected_by, ''), integrations.connected_by),
+         last_tested_at = CASE WHEN excluded.last_tested_at != '' THEN excluded.last_tested_at ELSE integrations.last_tested_at END,
+         last_error = excluded.last_error`
+    );
+
+    const localVaultMs = localMetaUpdatedAtMap.get('vault_updated_at') || 0;
+
+    for (const vault of ordered) {
+      ensureFirmRefsPresent(vault.firms);
+
+      const vaultMs = toEpochMs(vault.updatedAt);
+      if (Array.isArray(vault.platform_secrets_meta)) {
+        for (const row of vault.platform_secrets_meta) {
+          if (!row?.key) continue;
+          if (row.key === DELETED_KEYS_META_KEY) continue;
+          if (row.key === 'vault_updated_at' && localVaultMs >= vaultMs) continue;
+          const existingRowMs = localMetaUpdatedAtMap.get(row.key) || 0;
+          const candidateRowMs = Math.max(toEpochMs(row.updated_at), vaultMs);
+          if (existingRowMs > 0 && candidateRowMs > 0 && existingRowMs > candidateRowMs) {
+            continue;
+          }
+          upsertMeta.run(row.key, row.value ?? '', row.updated_at || vault.updatedAt || null);
+          if (candidateRowMs > existingRowMs) {
+            localMetaUpdatedAtMap.set(row.key, candidateRowMs);
+          }
         }
       }
 
-      const upsertKey = db.prepare(
-        `INSERT OR REPLACE INTO integration_keys
-         (id, firm_id, provider, label, key_preview, endpoint_or_target, config_enc, is_active, status,
-          capacity_mb, used_bytes, assignment_scope, assigned_firm_id, last_tested_at, last_error, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const k of bestVault.integration_keys) {
-        if (!k?.id || !k?.firm_id || !k?.provider) continue;
-        const firmExists = db.prepare('SELECT id FROM firms WHERE id = ?').get(k.firm_id);
-        if (!firmExists) continue;
+      const deletedDesktopRow = db
+        .prepare("SELECT value, updated_at FROM platform_secrets_meta WHERE key = 'deleted_desktop_tigris_at'")
+        .get() as { value?: string; updated_at?: string } | undefined;
+      const savedDesktopRow = db
+        .prepare("SELECT updated_at FROM platform_secrets_meta WHERE key = 'desktop_tigris_release_cfg'")
+        .get() as { updated_at?: string } | undefined;
+      if (deletedDesktopRow && savedDesktopRow) {
+        const delMs = Math.max(toEpochMs(deletedDesktopRow.value), toEpochMs(deletedDesktopRow.updated_at));
+        const cfgMs = toEpochMs(savedDesktopRow.updated_at);
+        if (delMs >= cfgMs) {
+          db.prepare("DELETE FROM platform_secrets_meta WHERE key = 'desktop_tigris_release_cfg'").run();
+        }
+      }
+
+      if (vault.superadmin?.password_hash) {
+        const existingSa = db
+          .prepare("SELECT id, password_hash FROM users WHERE lower(email) = 'admin@easyfirms.in'")
+          .get() as { id: string; password_hash?: string } | undefined;
+        const saOverrideNewer = localVaultMs > 0 && vaultMs > 0 && localVaultMs > vaultMs && Boolean(existingSa?.password_hash);
+        if (!saOverrideNewer) {
+          if (existingSa) {
+            db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+              vault.superadmin.password_hash,
+              existingSa.id
+            );
+          } else {
+            db.prepare(
+              `INSERT INTO users (id, full_name, short_name, email, mobile, password_hash, email_verified, mobile_verified)
+               VALUES (?, 'Platform Super Admin', 'SA', 'admin@easyfirms.in', '', ?, 1, 1)`
+            ).run(vault.superadmin.id || 'user_superadmin', vault.superadmin.password_hash);
+          }
+        }
+      }
+
+      const keysList =
+        vault.version >= 2 && Array.isArray(vault.integration_keys)
+          ? vault.integration_keys
+          : Array.isArray(vault.famgateway_keys)
+            ? vault.famgateway_keys.map((k) => ({ ...k, provider: k.provider || 'FamGateway' }))
+            : [];
+
+      for (const k of keysList) {
+        const keyId = String(k?.id || '').trim();
+        if (!keyId || !k?.provider || combinedTombstones.has(keyId)) continue;
+
+        const existingLocal = existingById.get(keyId);
+        // If local already has this key and local vault timestamp is strictly newer than this candidate, keep local version
+        if (existingLocal && localVaultMs > 0 && vaultMs > 0 && localVaultMs > vaultMs) {
+          continue;
+        }
+
+        const resolvedFirmId = ensureFirmRefsPresentAndFindFirm(k.firm_id);
         upsertKey.run(
-          k.id,
-          k.firm_id,
+          keyId,
+          resolvedFirmId,
           k.provider,
           k.label || k.provider,
           k.key_preview || '',
@@ -605,27 +762,17 @@ async function hydratePlatformSecretsFromCloud(): Promise<number> {
           k.created_by || 'Super Admin',
           k.created_at || new Date().toISOString()
         );
-        restoredKeyCount++;
+        existingById.set(keyId, k);
+        mergedKeyCount++;
       }
 
-      if (Array.isArray(bestVault.integrations)) {
-        const upsertInt = db.prepare(
-          `INSERT INTO integrations (id, firm_id, provider, status, config_enc, connected_by, last_tested_at, last_error)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(firm_id, provider) DO UPDATE SET
-             status = excluded.status,
-             config_enc = excluded.config_enc,
-             connected_by = excluded.connected_by,
-             last_tested_at = excluded.last_tested_at,
-             last_error = excluded.last_error`
-        );
-        for (const row of bestVault.integrations) {
-          if (!row?.id || !row?.firm_id || !row?.provider) continue;
-          const firmExists = db.prepare('SELECT id FROM firms WHERE id = ?').get(row.firm_id);
-          if (!firmExists) continue;
+      if (Array.isArray(vault.integrations)) {
+        for (const row of vault.integrations) {
+          if (!row?.id || !row?.provider) continue;
+          const resolvedFirmId = ensureFallbackFirmForOrphanKey(row.firm_id);
           upsertInt.run(
             row.id,
-            row.firm_id,
+            resolvedFirmId,
             row.provider,
             row.status || 'Not connected',
             row.config_enc || '',
@@ -635,58 +782,95 @@ async function hydratePlatformSecretsFromCloud(): Promise<number> {
           );
         }
       }
-      return;
     }
 
-    // Legacy v1 vault fallback (FamGateway only)
-    if (Array.isArray(bestVault.famgateway_keys) && bestVault.famgateway_keys.length > 0) {
-      const upsertKey = db.prepare(
-        `INSERT OR REPLACE INTO integration_keys
-         (id, firm_id, provider, label, key_preview, endpoint_or_target, config_enc, is_active, status,
-          capacity_mb, used_bytes, assignment_scope, assigned_firm_id, last_tested_at, last_error, created_by, created_at)
-         VALUES (?, ?, 'FamGateway', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const k of bestVault.famgateway_keys) {
-        const firmExists = db.prepare('SELECT id FROM firms WHERE id = ?').get(k.firm_id);
-        if (!firmExists) continue;
-        upsertKey.run(
-          k.id,
-          k.firm_id,
-          k.label || 'FamGateway',
-          k.key_preview || '',
-          k.endpoint_or_target || '',
-          k.config_enc || '',
-          Number(k.is_active || 0),
-          k.status || 'Connected',
-          Number(k.capacity_mb || 0),
-          Number(k.used_bytes || 0),
-          k.assignment_scope || 'global',
-          k.assigned_firm_id || '',
-          k.last_tested_at || '',
-          k.last_error || '',
-          k.created_by || 'Super Admin',
-          k.created_at || new Date().toISOString()
-        );
-        restoredKeyCount++;
-      }
-    }
+    saveDeletedIntegrationKeyIds(combinedTombstones);
   })();
 
-  return restoredKeyCount;
+  return mergedKeyCount;
 }
 
-let lastServerlessVaultRefreshMs = 0;
+function ensureFirmRefsPresentAndFindFirm(firmId?: string): string {
+  return ensureFallbackFirmForOrphanKey(firmId);
+}
+
+let inFlightVaultHydration: Promise<number> | null = null;
+
+async function hydratePlatformSecretsFromCloud(): Promise<number> {
+  if (inFlightVaultHydration) {
+    return inFlightVaultHydration;
+  }
+  inFlightVaultHydration = (async () => {
+    const candidates: ParsedPlatformVault[] = [];
+
+    const localDiskVault = readLocalEncryptedVaultCandidate();
+    if (localDiskVault) {
+      candidates.push(localDiskVault);
+    }
+
+    const s3Targets = dedupeS3Configs([
+      ...([getEnvTrigisConfig(), getEnvCloudflareR2Config()].filter(Boolean) as S3StorageConfig[]),
+      ...parseAllProviderS3Keys('TrigisAPI', false),
+      ...parseAllProviderS3Keys('Cloudflare R2', false),
+    ]);
+    const d1Targets = dedupeD1Configs([
+      ...([getEnvCloudflareD1Config()].filter(Boolean) as CloudflareD1Config[]),
+      ...parseAllCloudflareD1Keys(false),
+    ]);
+
+    for (const cfg of s3Targets) {
+      try {
+        const res = await fetchVaultObjectDetailed(PLATFORM_SECRETS_VAULT_KEY, [cfg]);
+        if (!res.buffer || res.buffer.length === 0) continue;
+        const parsed = parseEncryptedVaultEnvelope(res.buffer.toString('utf8'));
+        if (parsed) candidates.push(parsed);
+      } catch {
+        // ignore failed S3 vault read
+      }
+    }
+
+    for (const d1Cfg of d1Targets) {
+      try {
+        const d1Vault = await hydratePlatformSecretsFromD1(d1Cfg);
+        if (!d1Vault.encryptedEnvelope) continue;
+        const parsed = parseEncryptedVaultEnvelope(d1Vault.encryptedEnvelope);
+        if (parsed) {
+          if (!parsed.updatedAt && d1Vault.updatedAt) parsed.updatedAt = d1Vault.updatedAt;
+          candidates.push(parsed);
+        }
+      } catch {
+        // ignore failed D1 vault read
+      }
+    }
+
+    if (candidates.length === 0) return 0;
+
+    const merged = mergePlatformVaultCandidatesIntoDb(candidates);
+    const totalKeysRow = db.prepare('SELECT COUNT(*) as cnt FROM integration_keys').get() as { cnt: number };
+    const totalKeys = Number(totalKeysRow?.cnt || 0);
+
+    // Ensure local encrypted backup reflects the unioned set
+    if (totalKeys > 0) {
+      const snapshot = captureCurrentDbVaultSnapshot();
+      writeLocalEncryptedVaultFile(encryptSensitive(JSON.stringify(snapshot)));
+    }
+
+    return Math.max(merged, totalKeys);
+  })().finally(() => {
+    inFlightVaultHydration = null;
+  });
+
+  return inFlightVaultHydration;
+}
+
+let lastVaultRefreshMs = 0;
 
 export async function refreshPlatformSecretsFromCloudIfStale(maxAgeMs = 3000): Promise<void> {
-  const isServerless =
-    process.env.EASYFIRMS_NO_LISTEN === '1' ||
-    Boolean(process.env.NETLIFY) ||
-    Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
-  if (!isServerless || !runtimeState.initialized) return;
+  if (!runtimeState.initialized) return;
 
   const now = Date.now();
-  if (now - lastServerlessVaultRefreshMs < maxAgeMs) return;
-  lastServerlessVaultRefreshMs = now;
+  if (maxAgeMs > 0 && now - lastVaultRefreshMs < maxAgeMs) return;
+  lastVaultRefreshMs = now;
   await hydratePlatformSecretsFromCloud().catch(() => 0);
 }
 
@@ -696,27 +880,55 @@ export async function hydrateDatabaseOnStartup(): Promise<{
   detail: string;
   blockedByError?: boolean;
 }> {
+  // Initialize schema on active DB first so local disk SQLite tables are readable
+  initDatabase();
+
+  // Capture any pre-existing local keys/vault BEFORE remote DB replacement could swap the DB file
+  const preExistingLocalCandidates: ParsedPlatformVault[] = [];
+  const localDiskVault = readLocalEncryptedVaultCandidate();
+  if (localDiskVault) {
+    preExistingLocalCandidates.push(localDiskVault);
+  }
+  try {
+    const localKeysPre = db.prepare('SELECT COUNT(*) as cnt FROM integration_keys').get() as { cnt: number };
+    const localTombPre = getDeletedIntegrationKeyIds();
+    if (Number(localKeysPre?.cnt || 0) > 0 || localTombPre.size > 0) {
+      preExistingLocalCandidates.push(captureCurrentDbVaultSnapshot());
+    }
+  } catch {
+    // ignore pre-read error
+  }
+
   const envTrigis = getEnvTrigisConfig();
   const envR2 = getEnvCloudflareR2Config();
   const envD1 = getEnvCloudflareD1Config();
+
+  // Also check any Trigis / R2 / D1 keys already persisted in local durable SQLite or local encrypted vault
+  if (preExistingLocalCandidates.length > 0) {
+    mergePlatformVaultCandidatesIntoDb(preExistingLocalCandidates);
+  }
 
   runtimeState.hydrationBlockedByError = false;
   let hadTransientError = false;
   const bootErrors: string[] = [];
 
   // 1. Primary cloud boot hydration: TrigisAPI compressed master DB
-  if (envTrigis) {
+  const trigisHydrateCfg = envTrigis || parseAllProviderS3Keys('TrigisAPI', false)[0] || null;
+  if (trigisHydrateCfg) {
     try {
-      const trigisRes = await fetchVaultObjectDetailed(MASTER_DB_GZ_KEY, [envTrigis]);
+      const trigisRes = await fetchVaultObjectDetailed(MASTER_DB_GZ_KEY, [trigisHydrateCfg]);
       if (trigisRes.buffer && trigisRes.buffer.length > 0) {
         const rawDb = zlib.gunzipSync(trigisRes.buffer);
         replaceDatabaseFromBuffer(rawDb);
         initDatabase();
+        if (preExistingLocalCandidates.length > 0) {
+          mergePlatformVaultCandidatesIntoDb(preExistingLocalCandidates);
+        }
         await hydratePlatformSecretsFromCloud();
         runtimeState.initialized = true;
         runtimeState.lastHydratedFrom = 'TrigisAPI';
         runtimeState.lastHydratedAt = new Date().toISOString();
-        runtimeState.lastSyncTarget = `TrigisAPI (${envTrigis.bucket})`;
+        runtimeState.lastSyncTarget = `TrigisAPI (${trigisHydrateCfg.bucket})`;
         runtimeState.lastError = '';
         return { hydrated: true, source: 'TrigisAPI', detail: `Hydrated ${rawDb.length} bytes from TrigisAPI`, blockedByError: false };
       }
@@ -731,18 +943,22 @@ export async function hydrateDatabaseOnStartup(): Promise<{
   }
 
   // 2. Secondary cloud boot hydration: Cloudflare R2 compressed master DB
-  if (envR2) {
+  const r2HydrateCfg = envR2 || parseAllProviderS3Keys('Cloudflare R2', false)[0] || null;
+  if (r2HydrateCfg) {
     try {
-      const r2Res = await fetchVaultObjectDetailed(MASTER_DB_GZ_KEY, [envR2]);
+      const r2Res = await fetchVaultObjectDetailed(MASTER_DB_GZ_KEY, [r2HydrateCfg]);
       if (r2Res.buffer && r2Res.buffer.length > 0) {
         const rawDb = zlib.gunzipSync(r2Res.buffer);
         replaceDatabaseFromBuffer(rawDb);
         initDatabase();
+        if (preExistingLocalCandidates.length > 0) {
+          mergePlatformVaultCandidatesIntoDb(preExistingLocalCandidates);
+        }
         await hydratePlatformSecretsFromCloud();
         runtimeState.initialized = true;
         runtimeState.lastHydratedFrom = 'Cloudflare R2';
         runtimeState.lastHydratedAt = new Date().toISOString();
-        runtimeState.lastSyncTarget = `Cloudflare R2 (${envR2.bucket})`;
+        runtimeState.lastSyncTarget = `Cloudflare R2 (${r2HydrateCfg.bucket})`;
         runtimeState.lastError = '';
         return { hydrated: true, source: 'Cloudflare R2', detail: `Hydrated ${rawDb.length} bytes from Cloudflare R2`, blockedByError: false };
       }
@@ -756,20 +972,21 @@ export async function hydrateDatabaseOnStartup(): Promise<{
     }
   }
 
-  // Ensure ephemeral schema exists before relational D1 hydration or fresh seed
-  initDatabase();
-
   // 3. Tertiary cloud boot hydration: Cloudflare D1 REST API
-  if (envD1) {
+  const d1HydrateCfg = envD1 || parseAllCloudflareD1Keys(false)[0] || null;
+  if (d1HydrateCfg) {
     try {
-      const d1Res = await hydrateDatabaseFromCloudflareD1(envD1);
+      const d1Res = await hydrateDatabaseFromCloudflareD1(d1HydrateCfg);
       if (d1Res.ok) {
         initDatabase();
+        if (preExistingLocalCandidates.length > 0) {
+          mergePlatformVaultCandidatesIntoDb(preExistingLocalCandidates);
+        }
         await hydratePlatformSecretsFromCloud();
         runtimeState.initialized = true;
         runtimeState.lastHydratedFrom = 'Cloudflare D1';
         runtimeState.lastHydratedAt = new Date().toISOString();
-        runtimeState.lastSyncTarget = `Cloudflare D1 (${envD1.databaseId.slice(0, 8)}…)`;
+        runtimeState.lastSyncTarget = `Cloudflare D1 (${d1HydrateCfg.databaseId.slice(0, 8)}…)`;
         runtimeState.lastError = '';
         return {
           hydrated: true,
@@ -810,8 +1027,10 @@ export async function hydrateDatabaseOnStartup(): Promise<{
     source: 'Fresh Schema Seed',
     detail:
       restoredKeys > 0
-        ? `Restored ${restoredKeys} integration key(s) from encrypted Cloud Vault`
-        : 'Started fresh ephemeral query mirror',
+        ? `Restored ${restoredKeys} integration key(s) from durable local / encrypted Cloud Vault`
+        : isLocalFileSqliteActive()
+          ? 'Initialized durable local SQLite database'
+          : 'Started fresh ephemeral query mirror',
     blockedByError: false,
   };
 }
@@ -1001,17 +1220,22 @@ export async function syncAllPlatformPersistence(reason: string): Promise<Unifie
   markPlatformSecretsUpdated();
   const envBoot = hasConfiguredEnvBootstrap();
 
+  // Always write local encrypted vault mirror even before cloud targets are configured
+  const localSnapshot = captureCurrentDbVaultSnapshot();
+  const localVaultSaved = writeLocalEncryptedVaultFile(encryptSensitive(JSON.stringify(localSnapshot)));
+
   if (!hasConfiguredCloudTargets()) {
     return {
       ok: true,
       persistedToCloud: false,
       dbSynced: false,
-      vaultSynced: false,
-      cloudTarget: 'None (RAM only)',
-      vaultTargets: [],
+      vaultSynced: localVaultSaved,
+      cloudTarget: isLocalFileSqliteActive() ? 'Local Durable SQLite' : 'None (RAM only)',
+      vaultTargets: localVaultSaved ? ['Local Encrypted Vault'] : [],
       bootstrappedInEnv: envBoot.any,
-      warning:
-        'Saved in temporary server memory only. Add TrigisAPI, Cloudflare R2, or Cloudflare D1 storage keys AND configure at least one storage key in Netlify Environment Variables so API keys survive cold starts and redeployments.',
+      warning: isLocalFileSqliteActive()
+        ? 'Saved permanently in local durable SQLite & encrypted vault. Add TrigisAPI, Cloudflare R2, or Cloudflare D1 storage keys if you also want remote multi-host cloud backup.'
+        : 'Saved in temporary server memory only. Add TrigisAPI, Cloudflare R2, or Cloudflare D1 storage keys AND configure at least one storage key in Environment Variables so API keys survive serverless cold starts.',
     };
   }
 
@@ -1022,12 +1246,16 @@ export async function syncAllPlatformPersistence(reason: string): Promise<Unifie
     ? dbRes.provider
     : vaultRes.targets.length > 0
       ? vaultRes.targets.join(', ')
-      : 'None';
+      : isLocalFileSqliteActive()
+        ? 'Local Durable SQLite'
+        : 'None';
 
   let warning = '';
   if (!persistedToCloud) {
-    warning = `Saved locally in RAM, but cloud backup failed: ${dbRes.error || vaultRes.error || 'Unknown error'}.`;
-  } else if (!envBoot.any) {
+    warning = isLocalFileSqliteActive()
+      ? `Saved permanently in local durable SQLite, but remote cloud backup failed: ${dbRes.error || vaultRes.error || 'Unknown error'}.`
+      : `Saved locally in RAM, but cloud backup failed: ${dbRes.error || vaultRes.error || 'Unknown error'}.`;
+  } else if (!envBoot.any && isServerlessRuntime()) {
     warning =
       `Synced to ${cloudTarget}, but Netlify Environment Variables have no bootstrap storage credentials yet — set at least one storage provider (TRIGIS_*, R2_*, or CLOUDFLARE_*) plus CREDENTIAL_ENCRYPTION_KEY in Netlify Site Configuration so cold starts restore this vault automatically.`;
   }
@@ -1036,7 +1264,7 @@ export async function syncAllPlatformPersistence(reason: string): Promise<Unifie
     ok: true,
     persistedToCloud,
     dbSynced: dbRes.ok,
-    vaultSynced: vaultRes.ok,
+    vaultSynced: vaultRes.ok || localVaultSaved,
     cloudTarget,
     vaultTargets: vaultRes.targets,
     bootstrappedInEnv: envBoot.any,
@@ -1066,9 +1294,14 @@ export function getCloudPersistenceStatus() {
         ? `Cloudflare Failover Active (${[activeR2.length > 0 ? 'R2' : '', activeD1.length > 0 ? 'D1' : ''].filter(Boolean).join(' + ')})`
         : 'Bootstrap Mode (Add TrigisAPI / Cloudflare Keys)';
 
+  const durableLocal = isLocalFileSqliteActive();
+
   return {
-    storageMode: 'Ephemeral Memory Mirror + Strict Cloud Persistence',
-    zeroLocalPersistence: true,
+    storageMode: durableLocal
+      ? 'Durable Local SQLite + Non-Destructive Cloud Vault Sync'
+      : 'Ephemeral Memory Mirror + Strict Cloud Persistence',
+    zeroLocalPersistence: !durableLocal,
+    durableLocalPersistence: durableLocal,
     configured: hasConfiguredCloudTargets(),
     bootstrappedInEnv: envBoot.any,
     envProviders: {

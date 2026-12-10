@@ -193,14 +193,14 @@ export async function ensureServerlessAppReady(): Promise<void> {
     serverlessReadyPromise = (async () => {
       const hydration = await hydrateDatabaseOnStartup();
       ensureDemoWorkspace();
-      console.log(`EASYFIRMS ephemeral mirror ready (${hydration.source}: ${hydration.detail})`);
+      console.log(`EASYFIRMS storage engine ready (${hydration.source}: ${hydration.detail})`);
 
       const isServerless =
         process.env.EASYFIRMS_NO_LISTEN === '1' ||
         Boolean(process.env.NETLIFY) ||
         Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
 
-      if (hasConfiguredCloudTargets() && !hydration.blockedByError && (!isServerless || !hydration.hydrated)) {
+      if (hasConfiguredCloudTargets() && !hydration.blockedByError && (!isServerless || hydration.hydrated)) {
         if (isServerless) {
           await commitCloudDatabaseSnapshot({ reason: 'startup_baseline' }).catch(() => {});
         } else {

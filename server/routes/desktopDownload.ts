@@ -3,10 +3,11 @@ import { Router } from 'express';
 import {
   markPlatformSecretsUpdated,
   parseAllProviderS3Keys,
-  syncPlatformSecretsToCloudVault,
+  refreshPlatformSecretsFromCloudIfStale,
+  syncAllPlatformPersistence,
 } from '../cloudPersistence';
-import { decryptSensitive, encryptSensitive } from '../crypto';
-import { db } from '../db';
+import { decryptSensitive, encryptSensitive, maskSecret } from '../crypto';
+import { db, uid } from '../db';
 import { requireAuth, requireSuperAdmin } from '../middleware';
 import {
   createPresignedS3GetUrl,
@@ -508,7 +509,8 @@ router.get('/desktop/download', async (req: Request, res: Response) => {
 });
 
 // Super Admin: inspect active Tigris desktop credential sources (secrets masked)
-router.get('/desktop/tigris-config', requireAuth, requireSuperAdmin, (_req: Request, res: Response) => {
+router.get('/desktop/tigris-config', requireAuth, requireSuperAdmin, async (_req: Request, res: Response) => {
+  await refreshPlatformSecretsFromCloudIfStale(2000).catch(() => undefined);
   const saved = readSavedDesktopTigrisConfig();
   const dedicatedEnv = getDedicatedEnvDesktopTigrisCandidate();
   const platformEnv = getEnvTrigisConfig();
@@ -629,11 +631,84 @@ router.post('/desktop/tigris-config', requireAuth, requireSuperAdmin, async (req
       updatedAt: new Date().toISOString(),
     };
     writeSavedDesktopTigrisConfig(toStore);
-    await syncPlatformSecretsToCloudVault().catch(() => false);
+    db.prepare("DELETE FROM platform_secrets_meta WHERE key = 'deleted_desktop_tigris_at'").run();
+
+    // Mirror into platform TrigisAPI integration_keys if this (bucket, accessKeyId, endpoint) is not already stored
+    try {
+      const existingTrigis = parseAllProviderS3Keys('TrigisAPI', true);
+      const alreadyMirrored = existingTrigis.some(
+        (c) =>
+          c.id &&
+          c.bucket === toStore.bucket &&
+          c.accessKeyId === toStore.accessKeyId &&
+          (c.endpoint || DEFAULT_TRIGIS_ENDPOINT) === toStore.endpoint
+      );
+      if (!alreadyMirrored) {
+        const firmRow =
+          (db.prepare('SELECT id FROM firms WHERE id = ?').get(req.auth!.firmId) as { id: string } | undefined) ||
+          (db.prepare('SELECT id FROM firms ORDER BY created_at ASC LIMIT 1').get() as { id: string } | undefined);
+        if (firmRow?.id) {
+          const totalFreeTrialTrigis = (
+            db
+              .prepare(
+                "SELECT COUNT(*) as cnt FROM integration_keys WHERE provider = 'TrigisAPI' AND COALESCE(assignment_scope, 'free_trial') = 'free_trial' AND COALESCE(assigned_firm_id, '') = ''"
+              )
+              .get() as { cnt: number }
+          ).cnt;
+          const makeActive = totalFreeTrialTrigis === 0 ? 1 : 0;
+          const mirrorPayload = encryptSensitive(
+            JSON.stringify({
+              label: `Desktop Tigris · ${toStore.bucket}`,
+              accountId: '',
+              accessKeyId: toStore.accessKeyId,
+              secretAccessKey: toStore.secretAccessKey,
+              bucket: toStore.bucket,
+              endpoint: toStore.endpoint,
+              region: toStore.region,
+              addressingStyle: toStore.addressingStyle || 'auto',
+              capacityMb: 0,
+            })
+          );
+          const mirrorKeyId = uid('ikey');
+          db.prepare(
+            `INSERT INTO integration_keys (id, firm_id, provider, label, key_preview, endpoint_or_target, config_enc, is_active, status, capacity_mb, used_bytes, assignment_scope, assigned_firm_id, last_tested_at, last_error, created_by)
+             VALUES (?, ?, 'TrigisAPI', ?, ?, ?, ?, ?, 'Connected', 0, 0, 'free_trial', '', datetime('now'), '', ?)`
+          ).run(
+            mirrorKeyId,
+            firmRow.id,
+            `Desktop Tigris · ${toStore.bucket}`,
+            maskSecret(toStore.accessKeyId),
+            `${toStore.bucket} · ${toStore.endpoint}`,
+            mirrorPayload,
+            makeActive,
+            req.auth!.fullName
+          );
+          if (makeActive) {
+            db.prepare(
+              `INSERT INTO integrations (id, firm_id, provider, status, config_enc, connected_by, last_tested_at, last_error)
+               VALUES (?, ?, 'TrigisAPI', 'Connected', ?, ?, datetime('now'), '')
+               ON CONFLICT(firm_id, provider) DO UPDATE SET
+                 status = 'Connected',
+                 config_enc = excluded.config_enc,
+                 connected_by = excluded.connected_by,
+                 last_tested_at = excluded.last_tested_at,
+                 last_error = ''`
+            ).run(uid('int'), firmRow.id, mirrorPayload, req.auth!.fullName);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal if integration_keys mirror could not be inserted
+    }
+
+    const persistence = await syncAllPlatformPersistence('desktop_tigris_saved').catch(() => null);
 
     return res.json({
       ok: true,
       note: connRes.note || `Connected to Tigris bucket "${bucket}".`,
+      persistedToCloud: persistence?.persistedToCloud ?? false,
+      cloudTarget: persistence?.cloudTarget ?? '',
+      warning: persistence?.warning ?? '',
       savedConfig: {
         configured: true,
         endpoint: toStore.endpoint,
@@ -653,9 +728,13 @@ router.post('/desktop/tigris-config', requireAuth, requireSuperAdmin, async (req
 
 // Super Admin: remove dedicated saved desktop Tigris config (falls back to env/platform vault)
 router.delete('/desktop/tigris-config', requireAuth, requireSuperAdmin, async (_req: Request, res: Response) => {
+  const deletedAt = new Date().toISOString();
   db.prepare('DELETE FROM platform_secrets_meta WHERE key = ?').run(DESKTOP_TIGRIS_META_KEY);
-  markPlatformSecretsUpdated();
-  await syncPlatformSecretsToCloudVault().catch(() => false);
+  db.prepare(
+    "INSERT OR REPLACE INTO platform_secrets_meta (key, value, updated_at) VALUES ('deleted_desktop_tigris_at', ?, ?)"
+  ).run(deletedAt, deletedAt);
+  markPlatformSecretsUpdated(deletedAt);
+  await syncAllPlatformPersistence('desktop_tigris_cleared').catch(() => null);
   return res.json({ ok: true });
 });
 

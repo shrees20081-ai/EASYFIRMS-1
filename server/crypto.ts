@@ -1,20 +1,90 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+export function isServerlessRuntime(): boolean {
+  return (
+    process.env.EASYFIRMS_NO_LISTEN === '1' ||
+    Boolean(process.env.NETLIFY) ||
+    Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME)
+  );
+}
+
+export function getLocalDataDir(): string | null {
+  if (process.env.EASYFIRMS_SQLITE_MEMORY === '1' || isServerlessRuntime()) {
+    return null;
+  }
+  const targetDir = process.env.EASYFIRMS_DATA_DIR?.trim()
+    ? path.resolve(process.env.EASYFIRMS_DATA_DIR.trim())
+    : path.resolve(process.cwd(), '.easyfirms-data');
+  try {
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    return targetDir;
+  } catch {
+    return null;
+  }
+}
+
+interface PersistedRuntimeSecrets {
+  sessionSecret?: string;
+}
+
+const EPHEMERAL_FALLBACK_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+let cachedLocalRuntimeSecrets: PersistedRuntimeSecrets | null = null;
+
+function readOrCreateLocalRuntimeSecrets(): PersistedRuntimeSecrets {
+  if (cachedLocalRuntimeSecrets) return cachedLocalRuntimeSecrets;
+  const dataDir = getLocalDataDir();
+  if (!dataDir) {
+    cachedLocalRuntimeSecrets = {};
+    return cachedLocalRuntimeSecrets;
+  }
+  const secretsPath = path.join(dataDir, '.runtime-secrets.json');
+  try {
+    if (fs.existsSync(secretsPath)) {
+      const parsed = JSON.parse(fs.readFileSync(secretsPath, 'utf8')) as PersistedRuntimeSecrets;
+      if (parsed && typeof parsed === 'object' && typeof parsed.sessionSecret === 'string' && parsed.sessionSecret.length >= 32) {
+        cachedLocalRuntimeSecrets = parsed;
+        return cachedLocalRuntimeSecrets;
+      }
+    }
+  } catch {
+    // regenerate clean runtime secret file below if unreadable
+  }
+
+  const created: PersistedRuntimeSecrets = {
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
+  };
+  try {
+    fs.writeFileSync(secretsPath, JSON.stringify(created, null, 2), { mode: 0o600 });
+  } catch {
+    // ignore read-only error
+  }
+  cachedLocalRuntimeSecrets = created;
+  return cachedLocalRuntimeSecrets;
+}
 
 export function getSessionSecret(): string {
-  return process.env.SESSION_SECRET || EPHEMERAL_SESSION_SECRET;
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret) return envSecret;
+  const local = readOrCreateLocalRuntimeSecrets();
+  return local.sessionSecret || EPHEMERAL_FALLBACK_SESSION_SECRET;
 }
 
 function getEncryptionKey(): Buffer {
-  const raw = process.env.CREDENTIAL_ENCRYPTION_KEY || process.env.SESSION_SECRET || 'easyfirms-dev-key-material-32bytes';
+  const raw =
+    process.env.CREDENTIAL_ENCRYPTION_KEY?.trim() ||
+    process.env.SESSION_SECRET?.trim() ||
+    'easyfirms-dev-key-material-32bytes';
   return crypto.createHash('sha256').update(raw).digest();
 }
 
 function getDecryptionKeyCandidates(): Buffer[] {
+  const local = readOrCreateLocalRuntimeSecrets();
   const materials = [
     process.env.CREDENTIAL_ENCRYPTION_KEY?.trim(),
     process.env.SESSION_SECRET?.trim(),
+    local.sessionSecret,
     'easyfirms-dev-key-material-32bytes',
   ].filter((v): v is string => Boolean(v));
   const seen = new Set<string>();
@@ -80,6 +150,11 @@ export function decryptSensitive(cipherText: string): string {
     }
   }
   return '';
+}
+
+export function canDecryptSensitive(cipherText: string): boolean {
+  if (!cipherText) return false;
+  return decryptSensitive(cipherText).length > 0;
 }
 
 export function maskSecret(value?: string): string {

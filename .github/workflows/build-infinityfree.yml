@@ -29,7 +29,10 @@ jobs:
 
       - name: Install dependencies
         run: |
-          npm ci --legacy-peer-deps --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
+          npm ci --legacy-peer-deps --no-audit --no-fund || (
+            rm -rf node_modules
+            npm install --legacy-peer-deps --no-audit --no-fund --prefer-online
+          )
 
       - name: Build static frontend for InfinityFree (.rf.gd)
         env:

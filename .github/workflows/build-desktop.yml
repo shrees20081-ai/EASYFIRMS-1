@@ -8,6 +8,7 @@ on:
       - "desktop/**"
       - ".github/workflows/build-desktop.yml"
       - "package.json"
+      - "package-lock.json"
     tags:
       - "v*"
   workflow_dispatch:
@@ -48,12 +49,28 @@ jobs:
           cache: "npm"
 
       - name: Install root web dependencies
-        run: npm ci --legacy-peer-deps --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
+        shell: bash
+        run: |
+          set -o pipefail
+          npm ci --legacy-peer-deps --no-audit --no-fund --maxsockets=4 || (
+            echo "npm ci failed; cleaning node_modules and retrying fresh npm install..."
+            rm -rf node_modules
+            npm cache clean --force || true
+            npm install --legacy-peer-deps --no-audit --no-fund --prefer-online --maxsockets=4
+          )
 
       - name: Install desktop Electron dependencies
-        run: npm --prefix desktop install --legacy-peer-deps --no-audit --no-fund
+        shell: bash
+        run: |
+          set -o pipefail
+          npm --prefix desktop install --legacy-peer-deps --no-audit --no-fund --maxsockets=4 || (
+            echo "desktop npm install failed; cleaning desktop/node_modules and retrying..."
+            rm -rf desktop/node_modules
+            npm --prefix desktop install --legacy-peer-deps --no-audit --no-fund --prefer-online --maxsockets=4
+          )
 
       - name: Build EASYFIRMS web bundle for desktop
+        shell: bash
         env:
           VITE_API_BASE_URL: ""
           VITE_PUBLIC_SITE_URL: ${{ vars.VITE_PUBLIC_SITE_URL || 'https://easyfirms.netlify.app' }}
@@ -61,6 +78,7 @@ jobs:
         run: npm run build
 
       - name: Package ${{ matrix.platform }} desktop installer
+        shell: bash
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: npm --prefix desktop run ${{ matrix.dist_script }}

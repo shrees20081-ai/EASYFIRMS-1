@@ -326,7 +326,7 @@ export default function DesktopDownloadPage() {
                   onClick={() => setShowBuildGuide((prev) => !prev)}
                   className="inline-flex items-center gap-2 px-4 py-3 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0"
                 >
-                  <span>{showBuildGuide ? 'Hide Release Manager' : 'Tigris Upload & Release Setup'}</span>
+                  <span>{showBuildGuide ? 'Hide Release Manager' : 'Release Setup & Upload'}</span>
                 </button>
               </div>
 
@@ -466,10 +466,10 @@ export default function DesktopDownloadPage() {
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
                   <div>
                     <h2 className="font-display text-lg font-bold text-[#0F172A] dark:text-white">
-                      Tigris Installer Hosting &amp; Release Setup
+                      Installer Release Setup &amp; Tigris Manager
                     </h2>
                     <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
-                      Host <span className="font-mono-tabular">{WIN_ARTIFACT_NAME}</span> on Tigris (<span className="font-mono-tabular">t3.storage.dev</span>) as primary public storage, with GitHub Releases and Cloudflare R2 as fallbacks.
+                      Serves compiled installers from Tigris (<span className="font-mono-tabular">t3.storage.dev</span>), GitHub Releases, and Cloudflare R2.
                     </p>
                   </div>
                   <button
@@ -481,15 +481,16 @@ export default function DesktopDownloadPage() {
                   </button>
                 </div>
 
-                {/* Super Admin Direct Tigris Credential Form & .exe/.dmg Uploader */}
-                <div className="mt-6">
+                {/* Super Admin Tigris Credential Form & .exe/.dmg Uploader */}
+                <div className="mt-6 space-y-6">
                   {isSuperAdmin ? (
-                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                      {/* Credentials Form */}
-                      <form
-                        onSubmit={handleSaveTigrisConfig}
-                        className="lg:col-span-7 p-5 rounded-xl bg-[#F8FAFC] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-4"
-                      >
+                    <>
+                      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                        {/* Credentials Form */}
+                        <form
+                          onSubmit={handleSaveTigrisConfig}
+                          className="lg:col-span-7 p-5 rounded-xl bg-[#F8FAFC] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-4"
+                        >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <Database className="w-4 h-4 text-[#2563EB] shrink-0" />
@@ -701,13 +702,14 @@ export default function DesktopDownloadPage() {
                         </div>
                       </div>
                     </div>
+                    </>
                   ) : (
                     <div className="p-4 rounded-xl bg-[#F8FAFC] dark:bg-slate-950 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                         <span className="font-semibold text-[#0F172A] dark:text-white">
                           Are you the EASYFIRMS Super Admin?
                         </span>{' '}
-                        Sign in to enter Tigris credentials or upload <span className="font-mono-tabular">{WIN_ARTIFACT_NAME}</span> directly from this page. Public users never need to sign in to download once published.
+                        Sign in to configure Tigris release credentials or upload compiled Electron builds directly. Public users never need to sign in to download.
                       </div>
                       <Link
                         to="/login?redirect=%2Fdownload%3Fsetup%3D1"
@@ -723,22 +725,22 @@ export default function DesktopDownloadPage() {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
                   <div className="p-4 rounded-xl bg-[#F8FAFC] dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                     <div className="text-xs font-semibold text-[#0F172A] dark:text-white">
-                      Automated Tigris Upload via GitHub Actions
+                      Automated Electron Build via GitHub Actions
                     </div>
                     <ol className="mt-2.5 space-y-1.5 text-xs text-slate-600 dark:text-slate-300 list-decimal list-inside leading-relaxed">
-                      <li>Save <span className="font-mono-tabular">TRIGIS_ACCESS_KEY_ID</span>, <span className="font-mono-tabular">TRIGIS_SECRET_ACCESS_KEY</span>, <span className="font-mono-tabular">TRIGIS_BUCKET</span>, <span className="font-mono-tabular">TRIGIS_ENDPOINT</span>, and <span className="font-mono-tabular">TRIGIS_REGION</span> in Repository or <span className="font-mono-tabular">EASYFIRMS</span> Environment Secrets.</li>
-                      <li>Open the repository&apos;s top <strong>Actions</strong> tab (next to <em>Pull requests</em>, not <em>Settings → Secrets</em>), pick <strong>Build EASYFIRMS Desktop Apps (Windows &amp; macOS)</strong>, and click <strong>Run workflow</strong>.</li>
-                      <li>It builds <span className="font-mono-tabular">{WIN_ARTIFACT_NAME}</span> on Windows and uploads straight to Tigris key <span className="font-mono-tabular">desktop/{WIN_ARTIFACT_NAME}</span> automatically.</li>
+                      <li>Push the updated workflow &amp; dependencies to <span className="font-mono-tabular">main</span> and keep <span className="font-mono-tabular">TRIGIS_*</span> secrets in the <span className="font-mono-tabular">EASYFIRMS</span> Environment.</li>
+                      <li>Open the repository&apos;s top <strong>Actions</strong> tab, pick <strong>Build EASYFIRMS Desktop Apps (Windows &amp; macOS)</strong>, and click <strong>Run workflow</strong>.</li>
+                      <li>It builds full offline <span className="font-mono-tabular">{WIN_ARTIFACT_NAME}</span> &amp; <span className="font-mono-tabular">{MAC_ARTIFACT_NAME}</span> installers and uploads them to Tigris or GitHub Releases.</li>
                     </ol>
                   </div>
 
                   <div className="p-4 rounded-xl bg-[#F8FAFC] dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
                     <div className="text-xs font-semibold text-[#0F172A] dark:text-white">
-                      GitHub Releases &amp; Cloudflare R2 Fallbacks
+                      Tigris Primary &amp; Cloud Fallbacks
                     </div>
                     <ol className="mt-2.5 space-y-1.5 text-xs text-slate-600 dark:text-slate-300 list-decimal list-inside leading-relaxed">
-                      <li>Public landing page downloads resolve <strong>Tigris first</strong>, then explicit URLs, GitHub Releases, and Cloudflare R2 automatically.</li>
-                      <li>Set <span className="font-mono-tabular">DESKTOP_TRIGIS_*</span> or <span className="font-mono-tabular">TRIGIS_*</span> in Netlify environment variables so serverless cold starts stay connected without re-entering credentials.</li>
+                      <li>Public landing page downloads resolve <strong>Tigris release objects first</strong>, then fall back automatically to explicit URLs, GitHub Releases, and Cloudflare R2.</li>
+                      <li>Upload compiled <span className="font-mono-tabular">.exe</span>/<span className="font-mono-tabular">.dmg</span> artifacts directly to Tigris above so visitors receive instant signed redirects.</li>
                     </ol>
                   </div>
                 </div>

@@ -7,6 +7,7 @@ coverage/
 .env*
 !.env.example
 data/
+.easyfirms-data/
 desktop/node_modules/
 desktop/dist-electron/
 desktop/app-dist/

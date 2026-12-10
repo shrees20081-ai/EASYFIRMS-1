@@ -3,7 +3,7 @@ import path from 'path';
 import { Router, type Request } from 'express';
 import multer from 'multer';
 import { db, uid } from '../db';
-import { decryptSensitive, encryptSensitive, hashPassword, maskSecret, verifyPassword } from '../crypto';
+import { canDecryptSensitive, decryptSensitive, encryptSensitive, hashPassword, maskSecret, verifyPassword } from '../crypto';
 import { hasPermission, logActivity, rateLimit, requireAuth, requireBillingAdmin, requirePermission, requireSuperAdmin, SUPERADMIN_EMAIL } from '../middleware';
 import { logSecurityEvent, validateUploadedFileBuffer } from '../security';
 import {
@@ -30,6 +30,7 @@ import {
   getCloudPersistenceStatus,
   hasConfiguredCloudTargets,
   parseAllCloudflareD1Keys,
+  recordDeletedIntegrationKeyId,
   refreshPlatformSecretsFromCloudIfStale,
   syncAllPlatformPersistence,
   syncPlatformSecretsToCloudVault,
@@ -3127,14 +3128,40 @@ const DEFAULT_PROVIDERS = [
   'Finexo Books',
 ];
 
+function resolveValidPlatformFirmId(preferredFirmId?: string): string {
+  const clean = String(preferredFirmId || '').trim();
+  if (clean) {
+    const found = db.prepare('SELECT id FROM firms WHERE id = ?').get(clean) as { id: string } | undefined;
+    if (found) return found.id;
+  }
+  const demo = db.prepare("SELECT id FROM firms WHERE id = 'firm_demo_shree'").get() as { id: string } | undefined;
+  if (demo) return demo.id;
+  const first = db.prepare('SELECT id FROM firms ORDER BY created_at ASC LIMIT 1').get() as { id: string } | undefined;
+  if (first) return first.id;
+  db.prepare(
+    `INSERT OR IGNORE INTO firms (id, name, firm_type, email, plan_code, storage_quota_mb, whatsapp_free_msgs_limit)
+     VALUES ('firm_demo_shree', 'EASYFIRMS Platform HQ', 'Chartered Accountants', 'admin@easyfirms.in', 'starter_annual', 3072, 90)`
+  ).run();
+  return 'firm_demo_shree';
+}
+
 function syncProviderRowFromKeys(firmId: string, provider: string, actorName: string) {
+  const resolvedFirmId = resolveValidPlatformFirmId(firmId);
   const activeKey = db
-    .prepare('SELECT * FROM integration_keys WHERE firm_id = ? AND provider = ? AND is_active = 1 LIMIT 1')
-    .get(firmId, provider) as any;
+    .prepare(
+      `SELECT * FROM integration_keys
+       WHERE provider = ? AND is_active = 1
+       ORDER BY CASE WHEN firm_id = ? THEN 0 ELSE 1 END, created_at ASC
+       LIMIT 1`
+    )
+    .get(provider, resolvedFirmId) as any;
 
   if (activeKey) {
     const parentStatus =
       activeKey.status === 'Error' ? 'Error' : activeKey.status === 'Unverified' ? 'Unverified' : 'Connected';
+    const connectedBy = actorName || activeKey.created_by || 'Super Admin';
+    const testedAt = activeKey.last_tested_at || new Date().toISOString();
+    const lastError = activeKey.last_error || '';
     db.prepare(
       `INSERT INTO integrations (id, firm_id, provider, status, config_enc, connected_by, last_tested_at, last_error)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -3146,30 +3173,42 @@ function syncProviderRowFromKeys(firmId: string, provider: string, actorName: st
          last_error = excluded.last_error`
     ).run(
       uid('int'),
-      firmId,
+      resolvedFirmId,
       provider,
       parentStatus,
       activeKey.config_enc,
-      actorName || activeKey.created_by || 'Super Admin',
-      activeKey.last_tested_at || new Date().toISOString(),
-      activeKey.last_error || ''
+      connectedBy,
+      testedAt,
+      lastError
     );
+    db.prepare(
+      `UPDATE integrations
+       SET status = ?, config_enc = ?, connected_by = ?, last_tested_at = ?, last_error = ?
+       WHERE provider = ?`
+    ).run(parentStatus, activeKey.config_enc, connectedBy, testedAt, lastError, provider);
   } else {
     db.prepare(
-      `UPDATE integrations SET status = 'Not connected', config_enc = '', last_error = '' WHERE firm_id = ? AND provider = ?`
-    ).run(firmId, provider);
+      `UPDATE integrations SET status = 'Not connected', config_enc = '', last_error = '' WHERE provider = ?`
+    ).run(provider);
   }
 }
 
 function ensureLegacyKeyMigrated(firmId: string, provider: string) {
   const existingKeys = db
-    .prepare('SELECT COUNT(*) as cnt FROM integration_keys WHERE firm_id = ? AND provider = ?')
-    .get(firmId, provider) as { cnt: number };
+    .prepare('SELECT COUNT(*) as cnt FROM integration_keys WHERE provider = ?')
+    .get(provider) as { cnt: number };
   if (existingKeys.cnt > 0) return;
 
+  const resolvedFirmId = resolveValidPlatformFirmId(firmId);
   const row = db
-    .prepare('SELECT status, config_enc, connected_by, last_tested_at, last_error FROM integrations WHERE firm_id = ? AND provider = ?')
-    .get(firmId, provider) as any;
+    .prepare(
+      `SELECT firm_id, status, config_enc, connected_by, last_tested_at, last_error
+       FROM integrations
+       WHERE provider = ? AND COALESCE(config_enc, '') != ''
+       ORDER BY CASE WHEN firm_id = ? THEN 0 ELSE 1 END
+       LIMIT 1`
+    )
+    .get(provider, resolvedFirmId) as any;
   if (!row || !row.config_enc) return;
 
   try {
@@ -3181,7 +3220,7 @@ function ensureLegacyKeyMigrated(firmId: string, provider: string) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       uid('ikey'),
-      firmId,
+      resolveValidPlatformFirmId(row.firm_id || resolvedFirmId),
       provider,
       parsed.label || 'Primary Key',
       maskSecret(secret),
@@ -3198,7 +3237,8 @@ function ensureLegacyKeyMigrated(firmId: string, provider: string) {
   }
 }
 
-router.get('/integrations/cloud-status', requireAuth, requireSuperAdmin, (_req, res) => {
+router.get('/integrations/cloud-status', requireAuth, requireSuperAdmin, async (_req, res) => {
+  await refreshPlatformSecretsFromCloudIfStale(2000).catch(() => undefined);
   return res.json({
     ...getCloudPersistenceStatus(),
     booksDatabase: getBooksCloudPersistenceStatus(),
@@ -3218,13 +3258,14 @@ router.get('/integrations/assignable-firms', requireAuth, requireSuperAdmin, (_r
 });
 
 router.get('/integrations', requireAuth, requireSuperAdmin, async (req, res) => {
-  await refreshPlatformSecretsFromCloudIfStale().catch(() => undefined);
-  const firmId = req.auth!.firmId;
+  await refreshPlatformSecretsFromCloudIfStale(2000).catch(() => undefined);
+  const firmId = resolveValidPlatformFirmId(req.auth!.firmId);
   for (const provider of DEFAULT_PROVIDERS) {
     db.prepare(
       "INSERT OR IGNORE INTO integrations (id, firm_id, provider, status) VALUES (?, ?, ?, 'Not connected')"
     ).run(uid('int'), firmId, provider);
     ensureLegacyKeyMigrated(firmId, provider);
+    syncProviderRowFromKeys(firmId, provider, req.auth!.fullName);
   }
 
   const rows = db
@@ -3233,23 +3274,27 @@ router.get('/integrations', requireAuth, requireSuperAdmin, async (req, res) => 
 
   const keys = db
     .prepare(
-      `SELECT k.id, k.provider, k.label, k.key_preview, k.endpoint_or_target, k.is_active, k.status,
+      `SELECT k.id, k.firm_id, k.provider, k.label, k.key_preview, k.endpoint_or_target, k.config_enc, k.is_active, k.status,
               k.capacity_mb, k.used_bytes, k.last_tested_at, k.last_error, k.created_by, k.created_at,
               COALESCE(k.assignment_scope, 'free_trial') as assignment_scope,
               COALESCE(k.assigned_firm_id, '') as assigned_firm_id,
               COALESCE(af.name, '') as assigned_firm_name
        FROM integration_keys k
        LEFT JOIN firms af ON af.id = k.assigned_firm_id
-       WHERE k.firm_id = ?
        ORDER BY k.is_active DESC, k.created_at ASC`
     )
-    .all(firmId) as any[];
+    .all() as any[];
 
   const keysByProvider = new Map<string, any[]>();
-  for (const k of keys) {
-    const list = keysByProvider.get(k.provider) || [];
-    list.push(k);
-    keysByProvider.set(k.provider, list);
+  for (const rawKey of keys) {
+    const { config_enc: configEnc, ...rest } = rawKey;
+    const item = {
+      ...rest,
+      needs_reencrypt: Boolean(configEnc && !canDecryptSensitive(configEnc)),
+    };
+    const list = keysByProvider.get(rawKey.provider) || [];
+    list.push(item);
+    keysByProvider.set(rawKey.provider, list);
   }
 
   rows.sort((a, b) => {
@@ -3270,7 +3315,7 @@ router.get('/integrations', requireAuth, requireSuperAdmin, async (req, res) => 
 });
 
 router.post('/integrations/:provider/keys', requireAuth, requireSuperAdmin, async (req, res) => {
-  const firmId = req.auth!.firmId;
+  const firmId = resolveValidPlatformFirmId(req.auth!.firmId);
   const provider = decodeURIComponent(req.params.provider);
   const body = req.body || {};
   const label = String(body.label || 'API Key').trim().slice(0, 60) || 'API Key';
@@ -3622,9 +3667,9 @@ router.post('/integrations/:provider/keys', requireAuth, requireSuperAdmin, asyn
     db
       .prepare(
         `SELECT COUNT(*) as cnt FROM integration_keys
-         WHERE firm_id = ? AND provider = ? AND COALESCE(assignment_scope, 'free_trial') = ? AND COALESCE(assigned_firm_id, '') = ?`
+         WHERE provider = ? AND COALESCE(assignment_scope, 'free_trial') = ? AND COALESCE(assigned_firm_id, '') = ?`
       )
-      .get(firmId, provider, assignmentScope, assignedFirmId) as {
+      .get(provider, assignmentScope, assignedFirmId) as {
       cnt: number;
     }
   ).cnt;
@@ -3635,8 +3680,8 @@ router.post('/integrations/:provider/keys', requireAuth, requireSuperAdmin, asyn
       db.prepare(
         `UPDATE integration_keys
          SET is_active = 0
-         WHERE firm_id = ? AND provider = ? AND COALESCE(assignment_scope, 'free_trial') = ? AND COALESCE(assigned_firm_id, '') = ?`
-      ).run(firmId, provider, assignmentScope, assignedFirmId);
+         WHERE provider = ? AND COALESCE(assignment_scope, 'free_trial') = ? AND COALESCE(assigned_firm_id, '') = ?`
+      ).run(provider, assignmentScope, assignedFirmId);
     }
     db.prepare(
       `INSERT INTO integration_keys (id, firm_id, provider, label, key_preview, endpoint_or_target, config_enc, is_active, status, capacity_mb, used_bytes, assignment_scope, assigned_firm_id, last_tested_at, last_error, created_by)
@@ -3689,15 +3734,15 @@ router.post('/integrations/:provider/keys', requireAuth, requireSuperAdmin, asyn
 });
 
 router.put('/integrations/:provider/keys/:keyId/assign', requireAuth, requireSuperAdmin, async (req, res) => {
-  const firmId = req.auth!.firmId;
+  const firmId = resolveValidPlatformFirmId(req.auth!.firmId);
   const provider = decodeURIComponent(req.params.provider);
   if (!isProviderAssignable(provider)) {
     return res.status(400).json({ error: `${provider} uses global billing credentials and cannot be assigned per firm.` });
   }
 
   const keyRow = db
-    .prepare('SELECT id, label FROM integration_keys WHERE id = ? AND firm_id = ? AND provider = ?')
-    .get(req.params.keyId, firmId, provider) as { id: string; label: string } | undefined;
+    .prepare('SELECT id, label FROM integration_keys WHERE id = ? AND provider = ?')
+    .get(req.params.keyId, provider) as { id: string; label: string } | undefined;
   if (!keyRow) return res.status(404).json({ error: 'API key entry not found' });
 
   const requestedScope = String(req.body?.assignmentScope || 'free_trial').trim();
@@ -3723,8 +3768,8 @@ router.put('/integrations/:provider/keys/:keyId/assign', requireAuth, requireSup
   db.prepare(
     `UPDATE integration_keys
      SET assignment_scope = ?, assigned_firm_id = ?
-     WHERE id = ? AND firm_id = ?`
-  ).run(assignmentScope, assignedFirmId, keyRow.id, firmId);
+     WHERE id = ?`
+  ).run(assignmentScope, assignedFirmId, keyRow.id);
 
   logActivity(
     firmId,
@@ -3752,23 +3797,23 @@ router.put('/integrations/:provider/keys/:keyId/assign', requireAuth, requireSup
 });
 
 router.put('/integrations/:provider/keys/:keyId/activate', requireAuth, requireSuperAdmin, async (req, res) => {
-  const firmId = req.auth!.firmId;
+  const firmId = resolveValidPlatformFirmId(req.auth!.firmId);
   const provider = decodeURIComponent(req.params.provider);
   const keyRow = db
     .prepare(
       `SELECT id, label, COALESCE(assignment_scope, 'free_trial') as assignment_scope, COALESCE(assigned_firm_id, '') as assigned_firm_id
-       FROM integration_keys WHERE id = ? AND firm_id = ? AND provider = ?`
+       FROM integration_keys WHERE id = ? AND provider = ?`
     )
-    .get(req.params.keyId, firmId, provider) as any;
+    .get(req.params.keyId, provider) as any;
   if (!keyRow) return res.status(404).json({ error: 'API key entry not found' });
 
   db.transaction(() => {
     db.prepare(
       `UPDATE integration_keys
        SET is_active = 0
-       WHERE firm_id = ? AND provider = ? AND COALESCE(assignment_scope, 'free_trial') = ? AND COALESCE(assigned_firm_id, '') = ?`
-    ).run(firmId, provider, keyRow.assignment_scope, keyRow.assigned_firm_id);
-    db.prepare("UPDATE integration_keys SET is_active = 1, status = 'Connected', last_error = '' WHERE id = ? AND firm_id = ?").run(keyRow.id, firmId);
+       WHERE provider = ? AND COALESCE(assignment_scope, 'free_trial') = ? AND COALESCE(assigned_firm_id, '') = ?`
+    ).run(provider, keyRow.assignment_scope, keyRow.assigned_firm_id);
+    db.prepare("UPDATE integration_keys SET is_active = 1, status = 'Connected', last_error = '' WHERE id = ?").run(keyRow.id);
     syncProviderRowFromKeys(firmId, provider, req.auth!.fullName);
   })();
 
@@ -3785,14 +3830,21 @@ router.put('/integrations/:provider/keys/:keyId/activate', requireAuth, requireS
 });
 
 router.post('/integrations/:provider/keys/:keyId/test', requireAuth, requireSuperAdmin, async (req, res) => {
-  const firmId = req.auth!.firmId;
+  const firmId = resolveValidPlatformFirmId(req.auth!.firmId);
   const provider = decodeURIComponent(req.params.provider);
   const keyRow = db
-    .prepare('SELECT * FROM integration_keys WHERE id = ? AND firm_id = ? AND provider = ?')
-    .get(req.params.keyId, firmId, provider) as any;
+    .prepare('SELECT * FROM integration_keys WHERE id = ? AND provider = ?')
+    .get(req.params.keyId, provider) as any;
   if (!keyRow) return res.status(404).json({ error: 'API key entry not found' });
 
-  const cfg = JSON.parse(decryptSensitive(keyRow.config_enc) || '{}');
+  const decrypted = decryptSensitive(keyRow.config_enc);
+  if (!decrypted) {
+    return res.status(400).json({
+      error: 'Stored API key cannot be decrypted with the current server encryption key. Please re-add or re-save this key once.',
+      code: 'KEY_NEEDS_REENCRYPT',
+    });
+  }
+  const cfg = JSON.parse(decrypted || '{}');
   if (provider === 'TrigisAPI' || provider === 'Cloudflare R2') {
     const test = await testS3StorageConnection({
       provider,
@@ -4024,19 +4076,20 @@ router.post('/integrations/TrigisAPI/sync-db', requireAuth, requireSuperAdmin, a
 });
 
 router.delete('/integrations/:provider/keys/:keyId', requireAuth, requireSuperAdmin, async (req, res) => {
-  const firmId = req.auth!.firmId;
+  const firmId = resolveValidPlatformFirmId(req.auth!.firmId);
   const provider = decodeURIComponent(req.params.provider);
   const keyRow = db
-    .prepare('SELECT id, is_active FROM integration_keys WHERE id = ? AND firm_id = ? AND provider = ?')
-    .get(req.params.keyId, firmId, provider) as { id: string; is_active: number } | undefined;
+    .prepare('SELECT id, is_active FROM integration_keys WHERE id = ? AND provider = ?')
+    .get(req.params.keyId, provider) as { id: string; is_active: number } | undefined;
   if (!keyRow) return res.status(404).json({ error: 'API key entry not found' });
 
   db.transaction(() => {
-    db.prepare('DELETE FROM integration_keys WHERE id = ? AND firm_id = ?').run(keyRow.id, firmId);
+    db.prepare('DELETE FROM integration_keys WHERE id = ?').run(keyRow.id);
+    recordDeletedIntegrationKeyId(keyRow.id);
     if (keyRow.is_active) {
       const nextKey = db
-        .prepare("SELECT id FROM integration_keys WHERE firm_id = ? AND provider = ? AND status != 'Full' ORDER BY created_at ASC LIMIT 1")
-        .get(firmId, provider) as { id: string } | undefined;
+        .prepare("SELECT id FROM integration_keys WHERE provider = ? AND status != 'Full' ORDER BY created_at ASC LIMIT 1")
+        .get(provider) as { id: string } | undefined;
       if (nextKey) {
         db.prepare('UPDATE integration_keys SET is_active = 1 WHERE id = ?').run(nextKey.id);
       }
@@ -4056,7 +4109,7 @@ router.delete('/integrations/:provider/keys/:keyId', requireAuth, requireSuperAd
 });
 
 router.post('/integrations/:provider/connect', requireAuth, requireSuperAdmin, async (req, res) => {
-  const firmId = req.auth!.firmId;
+  const firmId = resolveValidPlatformFirmId(req.auth!.firmId);
   const provider = decodeURIComponent(req.params.provider);
   const config = req.body || {};
 
@@ -4100,7 +4153,7 @@ router.post('/integrations/:provider/connect', requireAuth, requireSuperAdmin, a
     const enc = encryptSensitive(JSON.stringify(s3Cfg));
     const keyId = uid('ikey');
     db.transaction(() => {
-      db.prepare('UPDATE integration_keys SET is_active = 0 WHERE firm_id = ? AND provider = ?').run(firmId, provider);
+      db.prepare('UPDATE integration_keys SET is_active = 0 WHERE provider = ?').run(provider);
       db.prepare(
         `INSERT INTO integration_keys (id, firm_id, provider, label, key_preview, endpoint_or_target, config_enc, is_active, status, capacity_mb, used_bytes, last_tested_at, last_error, created_by)
          VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'Connected', ?, 0, datetime('now'), '', ?)`
@@ -4141,7 +4194,7 @@ router.post('/integrations/:provider/connect', requireAuth, requireSuperAdmin, a
   const preview = maskSecret(String(config.apiKey || config.endpointOrSender || 'key'));
   const target = String(config.endpointOrSender || label);
   db.transaction(() => {
-    db.prepare('UPDATE integration_keys SET is_active = 0 WHERE firm_id = ? AND provider = ?').run(firmId, provider);
+    db.prepare('UPDATE integration_keys SET is_active = 0 WHERE provider = ?').run(provider);
     db.prepare(
       `INSERT INTO integration_keys (id, firm_id, provider, label, key_preview, endpoint_or_target, config_enc, is_active, status, last_tested_at, last_error, created_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, 1, 'Connected', datetime('now'), '', ?)`
@@ -4164,9 +4217,9 @@ router.post('/integrations/:provider/connect', requireAuth, requireSuperAdmin, a
 router.post('/integrations/:provider/disconnect', requireAuth, requireSuperAdmin, async (req, res) => {
   const provider = decodeURIComponent(req.params.provider);
   db.transaction(() => {
-    db.prepare('UPDATE integration_keys SET is_active = 0 WHERE firm_id = ? AND provider = ?').run(req.auth!.firmId, provider);
-    db.prepare("UPDATE integrations SET status = 'Not connected', config_enc = '', last_error = '' WHERE firm_id = ? AND provider = ?").run(
-      req.auth!.firmId,
+    // Disconnecting only deactivates runtime usage; saved API keys stay permanent until explicitly deleted.
+    db.prepare('UPDATE integration_keys SET is_active = 0 WHERE provider = ?').run(provider);
+    db.prepare("UPDATE integrations SET status = 'Not connected', config_enc = '', last_error = '' WHERE provider = ?").run(
       provider
     );
   })();

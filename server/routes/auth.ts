@@ -16,7 +16,12 @@ import {
 } from '../middleware';
 import { issueWsTicket, logSecurityEvent } from '../security';
 import { scheduleFirmDatabaseBackup } from './pmsOperations';
-import { commitCloudDatabaseSnapshot, hasConfiguredCloudTargets, syncPlatformSecretsToCloudVault } from '../cloudPersistence';
+import {
+  commitCloudDatabaseSnapshot,
+  hasConfiguredCloudTargets,
+  refreshPlatformSecretsFromCloudIfStale,
+  syncPlatformSecretsToCloudVault,
+} from '../cloudPersistence';
 import { pushVariablesToRailway, resolveRailwaySyncConfig } from '../secretsManager';
 import { renderOtpVerificationEmail, sendEmailViaBrevo } from '../brevoMailer';
 import { runSignupPromotionalAutomations } from '../promoAutomation';
@@ -161,7 +166,8 @@ function getDefaultFirmForSuperAdmin(): string {
   return firmId;
 }
 
-router.get('/auth/superadmin-status', (_req, res) => {
+router.get('/auth/superadmin-status', async (_req, res) => {
+  await refreshPlatformSecretsFromCloudIfStale(0).catch(() => undefined);
   const envPass = process.env.SUPERADMIN_PASSWORD?.trim();
   const row = db
     .prepare('SELECT password_hash FROM users WHERE lower(email) = ?')
@@ -630,7 +636,7 @@ router.post('/auth/register', rateLimit(20, 60_000), (req, res) => {
   return res.status(outcome.status).json(outcome.body);
 });
 
-router.post('/auth/login', rateLimit(30, 60_000), (req, res) => {
+router.post('/auth/login', rateLimit(30, 60_000), async (req, res) => {
   const { identifier, password, acceptedTerms } = req.body || {};
   if (!identifier || !password) {
     return res.status(400).json({ error: 'Email or mobile and password are required.' });
@@ -641,6 +647,7 @@ router.post('/auth/login', rateLimit(30, 60_000), (req, res) => {
   const clean = String(identifier).trim().toLowerCase();
 
   if (clean === SUPERADMIN_EMAIL) {
+    await refreshPlatformSecretsFromCloudIfStale(0).catch(() => undefined);
     const envPass = process.env.SUPERADMIN_PASSWORD?.trim();
     let user = db.prepare('SELECT * FROM users WHERE lower(email) = ?').get(SUPERADMIN_EMAIL) as any;
     const uiOverrideRow = db

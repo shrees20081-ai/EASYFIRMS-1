@@ -2322,10 +2322,14 @@ export function AccountIntegrationsPage() {
               </div>
               <div>
                 <div className="text-sm font-bold text-slate-900 dark:text-white">
-                  Zero-Local Cloud Database Persistence &amp; Failover Posture
+                  {cloudStatus.durableLocalPersistence
+                    ? 'Permanent Local SQLite + Cloud Vault Failover Posture'
+                    : 'Cloud Database Persistence & Failover Posture'}
                 </div>
                 <div className="text-xs text-slate-500">
-                  Runtime SQLite runs ephemerally in RAM (`:memory:`). All writes commit directly to TrigisAPI first and automatically fail over to Cloudflare R2 &amp; Cloudflare D1 when TrigisAPI buckets are full.
+                  {cloudStatus.durableLocalPersistence
+                    ? 'Saved API keys persist permanently on local disk (.easyfirms-data) AND sync non-destructively to TrigisAPI, Cloudflare R2 & Cloudflare D1 until manually deleted.'
+                    : 'Runtime SQLite runs ephemerally in serverless RAM. All writes commit to TrigisAPI first and fail over to Cloudflare R2 & Cloudflare D1 when full.'}
                 </div>
               </div>
             </div>
@@ -2410,7 +2414,7 @@ export function AccountIntegrationsPage() {
               </div>
             </div>
           )}
-          {!cloudStatus.bootstrappedInEnv && (
+          {!cloudStatus.bootstrappedInEnv && !cloudStatus.durableLocalPersistence && (
             <div className="p-3.5 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 text-amber-950 dark:text-amber-200 text-xs space-y-2">
               <div className="flex items-start gap-2">
                 <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
@@ -2967,6 +2971,11 @@ export function AccountIntegrationsPage() {
                                 )}
                                 {k.status === 'Error' && (
                                   <span className="text-[11px] font-medium text-red-600">· Error</span>
+                                )}
+                                {k.needs_reencrypt && (
+                                  <span className="text-[11px] font-semibold text-amber-600 dark:text-amber-400">
+                                    · Re-save Required
+                                  </span>
                                 )}
                                 {isAssignable && (
                                   <span

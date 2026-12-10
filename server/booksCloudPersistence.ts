@@ -60,16 +60,17 @@ function updateBooksKeyState(
 ) {
   if (!keyId) return;
   try {
-    const keyRow = db.prepare('SELECT firm_id, provider FROM integration_keys WHERE id = ?').get(keyId) as
-      | { firm_id: string; provider: string }
-      | undefined;
+    const keyRow = db
+      .prepare("SELECT firm_id, provider, COALESCE(assignment_scope, 'free_trial') as assignment_scope, COALESCE(assigned_firm_id, '') as assigned_firm_id FROM integration_keys WHERE id = ?")
+      .get(keyId) as { firm_id: string; provider: string; assignment_scope: string; assigned_firm_id: string } | undefined;
     if (!keyRow) return;
 
     if (isActive) {
-      db.prepare('UPDATE integration_keys SET is_active = 0 WHERE firm_id = ? AND provider = ?').run(
-        keyRow.firm_id,
-        keyRow.provider
-      );
+      db.prepare(
+        `UPDATE integration_keys
+         SET is_active = 0
+         WHERE provider = ? AND COALESCE(assignment_scope, 'free_trial') = ? AND COALESCE(assigned_firm_id, '') = ?`
+      ).run(keyRow.provider, keyRow.assignment_scope, keyRow.assigned_firm_id);
     }
 
     db.prepare(

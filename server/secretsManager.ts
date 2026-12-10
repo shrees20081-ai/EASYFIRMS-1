@@ -1,5 +1,5 @@
 import { db } from './db';
-import { decryptSensitive, getSessionSecret, maskSecret } from './crypto';
+import { decryptSensitive, getLocalDataDir, getSessionSecret, maskSecret } from './crypto';
 import { normalizeSafeHttpsUrl, resolveScopedIntegrationKeyRows } from './integrationResolver';
 import {
   getEnvCloudflareD1Config,
@@ -570,8 +570,10 @@ export function collectUnifiedRuntimeSecretsForRailway(overrides?: {
     out[key] = str;
   };
 
-  // Core runtime security & app URLs
-  setIfValid('SESSION_SECRET', process.env.SESSION_SECRET || getSessionSecret());
+  // Core runtime security & app URLs (only sync SESSION_SECRET if env-set or durably persisted on disk)
+  if (process.env.SESSION_SECRET?.trim() || getLocalDataDir()) {
+    setIfValid('SESSION_SECRET', process.env.SESSION_SECRET || getSessionSecret());
+  }
   setIfValid('CREDENTIAL_ENCRYPTION_KEY', process.env.CREDENTIAL_ENCRYPTION_KEY);
   const uiOverrideRow = db
     .prepare("SELECT value FROM platform_secrets_meta WHERE key = 'superadmin_ui_override'")
@@ -1015,8 +1017,12 @@ export function getUnifiedSecretsStatus() {
     {
       key: 'SESSION_SECRET',
       group: 'Admin & Security',
-      isSet: hasCustomSessionSecret,
-      source: hasCustomSessionSecret ? 'Host Env' : 'Ephemeral RAM Fallback',
+      isSet: hasCustomSessionSecret || Boolean(getLocalDataDir()),
+      source: hasCustomSessionSecret
+        ? 'Host Env'
+        : getLocalDataDir()
+          ? 'Local Durable Secret'
+          : 'Ephemeral RAM Fallback',
     },
     {
       key: 'FAMGATEWAY_API_KEY',

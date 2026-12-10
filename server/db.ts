@@ -2,19 +2,57 @@ import crypto from 'crypto';
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
+import { getLocalDataDir } from './crypto';
 
-function configureEphemeralDb(conn: Database.Database): Database.Database {
+function getLocalSqliteDbPath(): string | null {
+  const dir = getLocalDataDir();
+  return dir ? path.join(dir, 'easyfirms.db') : null;
+}
+
+function configureSqliteConn(conn: Database.Database, fileBacked: boolean): Database.Database {
   conn.pragma('busy_timeout = 5000');
   conn.pragma('foreign_keys = ON');
+  if (fileBacked) {
+    try {
+      conn.pragma('journal_mode = DELETE');
+      conn.pragma('synchronous = NORMAL');
+    } catch {
+      // ignore pragma fallback
+    }
+  }
   return conn;
 }
 
-function createEphemeralDatabase(): Database.Database {
-  // Strictly ephemeral in-memory SQLite query mirror — zero permanent local files on disk
-  return configureEphemeralDb(new Database(':memory:'));
+function openActiveDatabase(): Database.Database {
+  const dbPath = getLocalSqliteDbPath();
+  if (dbPath) {
+    try {
+      const conn = configureSqliteConn(new Database(dbPath), true);
+      const check = conn.pragma('quick_check', { simple: true });
+      if (check === 'ok') {
+        return conn;
+      }
+      conn.close();
+    } catch {
+      // fall through to backup/clean db
+    }
+    try {
+      if (fs.existsSync(dbPath)) {
+        fs.renameSync(dbPath, `${dbPath}.corrupt.${Date.now()}`);
+      }
+      return configureSqliteConn(new Database(dbPath), true);
+    } catch {
+      // fall back to :memory: if directory became unwritable
+    }
+  }
+  return configureSqliteConn(new Database(':memory:'), false);
 }
 
-let currentDb: Database.Database = createEphemeralDatabase();
+let currentDb: Database.Database = openActiveDatabase();
+
+export function isLocalFileSqliteActive(): boolean {
+  return Boolean(getLocalSqliteDbPath());
+}
 
 export const db: Database.Database = new Proxy({} as Database.Database, {
   get(_target, prop) {
@@ -28,7 +66,41 @@ export function exportDatabaseBuffer(): Buffer {
 }
 
 export function replaceDatabaseFromBuffer(buf: Buffer): void {
-  const next = configureEphemeralDb(new Database(buf));
+  const dbPath = getLocalSqliteDbPath();
+  if (dbPath) {
+    const tmpPath = `${dbPath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+    fs.writeFileSync(tmpPath, buf, { mode: 0o600 });
+    const verifyConn = configureSqliteConn(new Database(tmpPath), true);
+    const check = verifyConn.pragma('quick_check', { simple: true });
+    verifyConn.close();
+    if (check !== 'ok') {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup error
+      }
+      throw new Error(`Hydrated SQLite snapshot integrity check failed: ${String(check)}`);
+    }
+
+    const prev = currentDb;
+    try {
+      prev.close();
+    } catch {
+      // ignore
+    }
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      try {
+        if (fs.existsSync(`${dbPath}${suffix}`)) fs.unlinkSync(`${dbPath}${suffix}`);
+      } catch {
+        // ignore
+      }
+    }
+    fs.renameSync(tmpPath, dbPath);
+    currentDb = configureSqliteConn(new Database(dbPath), true);
+    return;
+  }
+
+  const next = configureSqliteConn(new Database(buf), false);
   const check = next.pragma('quick_check', { simple: true });
   if (check !== 'ok') {
     next.close();
@@ -45,12 +117,22 @@ export function replaceDatabaseFromBuffer(buf: Buffer): void {
 
 export function resetEphemeralDatabase(): void {
   const prev = currentDb;
-  currentDb = createEphemeralDatabase();
   try {
     prev.close();
   } catch {
     // ignore
   }
+  const dbPath = getLocalSqliteDbPath();
+  if (dbPath) {
+    for (const target of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+      try {
+        if (fs.existsSync(target)) fs.unlinkSync(target);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  currentDb = openActiveDatabase();
 }
 
 function ensureColumn(table: string, column: string, definition: string) {
