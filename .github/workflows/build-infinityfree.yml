@@ -21,26 +21,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
-
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
 
-      - name: Install dependencies (Bun with npm fallback)
+      - name: Install dependencies
         run: |
-          bun install || npm install --legacy-peer-deps
+          npm ci --legacy-peer-deps --no-audit --no-fund || npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Build static frontend for InfinityFree (.rf.gd)
         env:
           VITE_API_BASE_URL: ${{ github.event.inputs.api_base_url || vars.VITE_API_BASE_URL || 'https://easyfirms-production.up.railway.app' }}
           VITE_PUBLIC_SITE_URL: ${{ vars.VITE_PUBLIC_SITE_URL || 'https://easyfirm.rf.gd' }}
         run: |
-          bun run build || npm run build
+          npm run build
 
       - name: Verify dist output, .htaccess, SEO artifacts, and InfinityFree ZIP
         run: |

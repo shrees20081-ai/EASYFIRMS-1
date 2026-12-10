@@ -1,10 +1,10 @@
 {
   "$schema": "https://railway.com",
   "build": {
-    "buildCommand": "bun run build"
+    "buildCommand": "npm run build"
   },
   "deploy": {
-    "startCommand": "bun run server.ts",
+    "startCommand": "npm start",
     "healthcheckPath": "/api/health",
     "restartPolicyType": "ON_FAILURE"
   }

@@ -10,10 +10,6 @@
 
 [build.environment]
   NODE_VERSION = "22"
-  # bun.lock is present, so Netlify installs dependencies with Bun. The lockfile
-  # uses format v2 (written by Bun 1.4.x); older Bun versions can't parse it and
-  # also try to compile better-sqlite3 with node-gyp instead of using its prebuilds.
-  BUN_VERSION = "1.4.5"
   NPM_FLAGS = "--legacy-peer-deps --no-audit --no-fund"
 
 # Security headers for frontend & API hosted together on Netlify
